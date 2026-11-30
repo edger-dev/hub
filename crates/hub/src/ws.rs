@@ -157,6 +157,7 @@ impl WsHubListener {
                                     return;
                                 };
                                 // task: 64ea20790ff987973b4ec5f5e7f6db7e39436f4edbb5ffa68f37f418c7aa3adc@76c3f21208c1246647242d8daa18cae25ccdbe0c2bfb45598dbd63196277ba2d
+                                eprintln!("hub WebSocket upgraded");
                                 if let Err(error) = serve_connection_traced(
                                     hub,
                                     link,
