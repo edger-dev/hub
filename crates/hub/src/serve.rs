@@ -754,6 +754,21 @@ where
     L::Tx: Send + 'static,
     L::Rx: Send + 'static,
 {
+    serve_connection_traced(hub, link, on_handle, |_| {}, || {}).await
+}
+
+pub(crate) async fn serve_connection_traced<L>(
+    hub: ServedHub,
+    link: L,
+    on_handle: impl FnOnce(ConnectionHandle),
+    on_lane: impl Fn(&str) + Send + Sync + 'static,
+    on_closed: impl FnOnce() + Send + 'static,
+) -> Result<(), vox::ConnectionError>
+where
+    L: Link + Send + 'static,
+    L::Tx: Send + 'static,
+    L::Rx: Send + 'static,
+{
     let (publish, connection) = watch::channel(None);
     let registered = Arc::new(Mutex::new(None));
     let registered_peer = Arc::new(Mutex::new(ReverseRegistration::Open(None)));
@@ -793,6 +808,7 @@ where
         move |request: &vox::LaneRequest,
               lane: vox::PendingLane|
               -> Result<(), vox::LaneRejection> {
+            on_lane(request.service());
             match request.service() {
                 "NodeIngress" => {
                     lane.handle_with(NodeIngressDispatcher::new(node_handler.clone()));
@@ -837,6 +853,7 @@ where
     on_handle(handle.clone());
 
     handle.closed().await;
+    on_closed();
 
     // The link is gone — discovery must reflect that (§2.6).
     if let Some(target) = registered.lock().await.take() {

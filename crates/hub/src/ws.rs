@@ -11,7 +11,7 @@ use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::serve::{ServedHub, serve_connection_with};
+use crate::serve::{ServedHub, serve_connection_traced};
 use crate::tcp::LiveConnections;
 
 enum Request {
@@ -157,11 +157,18 @@ impl WsHubListener {
                                     return;
                                 };
                                 // task: 64ea20790ff987973b4ec5f5e7f6db7e39436f4edbb5ffa68f37f418c7aa3adc@76c3f21208c1246647242d8daa18cae25ccdbe0c2bfb45598dbd63196277ba2d
-                                if let Err(error) = serve_connection_with(hub, link, move |handle| {
-                                    if let Ok(mut handles) = handles.lock() {
-                                        handles.push(handle);
-                                    }
-                                })
+                                if let Err(error) = serve_connection_traced(
+                                    hub,
+                                    link,
+                                    move |handle| {
+                                        eprintln!("hub WebSocket connection established");
+                                        if let Ok(mut handles) = handles.lock() {
+                                            handles.push(handle);
+                                        }
+                                    },
+                                    |service| eprintln!("hub WebSocket lane requested: {service}"),
+                                    || eprintln!("hub WebSocket connection closed"),
+                                )
                                 .await
                                 {
                                     eprintln!("hub WebSocket connection failed: {error}");
