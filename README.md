@@ -195,17 +195,59 @@ Hub acts as a credential broker for sandboxed agents. Coordinators request token
 
 ## Connection authentication
 
-Each peer has its own Ed25519 keypair. Create one with `hub keygen PEER PATH`,
-which writes the private key with mode `0600` and prints its public key and
-fingerprint. Set `HUB_PRIVATE_KEY_FILE` on hubs, nodes, and consumers, and set
-`HUB_TRUST_FILE` on each hub to a public trust file containing one peer, public
-key, and comma-separated roles per line:
+Each peer has its own Ed25519 keypair. Set `HUB_PRIVATE_KEY_FILE` on hubs,
+nodes, and consumers, and set `HUB_TRUST_FILE` on each hub to a public trust
+file containing one peer, public key, and comma-separated roles per line:
 
 ```text
 hub <hub-public-key> peer,consumer
 edger <edger-public-key> peer,node,session,consumer
 yolo <yolo-public-key> node,session,consumer
 ```
+
+### Generating a key
+
+Mint a keypair with `hub keygen PEER PATH`, which writes the private key with
+mode `0600` and prints `peer=`, `key_id=` and `public=`. On a machine without a
+hub checkout, run it from the flake:
+
+```sh
+nix run github:edger-dev/hub#hub -- keygen work ~/.config/hub.key
+```
+
+The `PEER` argument is only the label printed beside the key; the file stores
+the 32-byte seed and nothing else. The identity a client presents comes from
+its own configuration — a kudo shim signs as `NODE_ID`, else its hostname — so
+the trust line must use that name, not the label passed to `keygen`. Keep
+`hub.key` out of version control; only the public line is shared.
+
+Add the printed public key to every hub's trust file in the format above, with
+the roles the client needs: a consumer that registers a session uses
+`session,consumer`; one that only makes calls needs `consumer`; a node adds
+`node`, and a peer hub adds `peer`.
+
+#### Without the hub binary
+
+The key is a plain Ed25519 keypair and needs no hub code to mint: the private
+file is the 32-byte seed as 64 lowercase hex characters, and the trust line
+carries the 32-byte public key the same way. This is **not** an SSH key — same
+curve, different container — so `ssh-keygen` output cannot be used directly.
+With OpenSSL 3:
+
+```sh
+openssl genpkey -algorithm ed25519 -out hub.pem
+openssl pkey -in hub.pem -outform DER \
+  | tail -c 32 | od -An -v -tx1 | tr -d ' \n' > hub.key
+chmod 600 hub.key
+openssl pkey -in hub.pem -pubout -outform DER \
+  | tail -c 32 | od -An -v -tx1 | tr -d ' \n'; echo
+```
+
+The DER encodings end with the raw 32 bytes, so `tail -c 32` extracts the seed
+and the public key; the result matches what `hub keygen` would print for the
+same seed. Node can mint one the same way by exporting an Ed25519 pair as DER.
+Delete the PEM once the seed and public key are recorded; `hub.key` is the
+private key.
 
 The hub issues a fresh single-use, 60-second nonce for each service lane. The
 peer signs the hub name, role, peer identity, key fingerprint, and nonce. A node,
