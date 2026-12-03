@@ -273,3 +273,60 @@ fn close_wait_on(port: u16) -> bool {
         fields.len() > 3 && fields[1].ends_with(&port) && fields[3] == "08"
     })
 }
+
+/// A topology subscriber whose client disappears is reaped with its
+/// connection: the stored channel must not keep the accepted socket open.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_topology_subscriber_that_disconnects_is_reaped() {
+    let listener = HubListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().port();
+    let addr = listener.local_addr().to_string();
+    let hub = ServedHub::new();
+    let served = hub.clone();
+    tokio::spawn(async move { listener.serve(served).await });
+
+    let socket = TcpStream::connect(&addr).await.expect("connect");
+    let connection = vox::initiator_on(vox::transport::tcp::StreamLink::tcp(socket))
+        .establish_connection()
+        .await
+        .expect("consumer establish");
+    let consumer: ConsumerApiClient = connection.open_lane().await.expect("lane");
+    let (tx, rx) = vox::channel::<hub_protocol::TopologyEvent>();
+    // The subscription streams within its call: it stays in flight until the
+    // connection ends, so it runs on a task of its own.
+    let subscription = tokio::spawn(async move {
+        let _ = consumer.subscribe_topology(tx).await;
+    });
+    // The client tab goes away: its receive side is dropped with it.
+    drop(rx);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while hub.subscriber_count().await == 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the topology subscriber never registered"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // The client goes away entirely.
+    connection.shutdown().expect("shut the client down");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(connection);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while hub.subscriber_count().await != 0 {
+        assert!(
+            Instant::now() < deadline,
+            "the topology subscriber was never reaped"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        !close_wait_on(port),
+        "the hub kept the topology subscriber's socket in CLOSE_WAIT"
+    );
+    subscription.abort();
+}

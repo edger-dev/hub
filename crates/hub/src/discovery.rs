@@ -12,7 +12,8 @@ use vox::Tx;
 /// The set of live topology subscribers.
 #[derive(Default)]
 pub struct Subscribers {
-    channels: Vec<Tx<TopologyEvent>>,
+    channels: Vec<(u64, Tx<TopologyEvent>)>,
+    next: u64,
 }
 
 impl Subscribers {
@@ -20,12 +21,23 @@ impl Subscribers {
     pub fn new() -> Self {
         Self {
             channels: Vec::new(),
+            next: 0,
         }
     }
 
-    /// Add a subscriber's channel to the fan-out.
-    pub fn add(&mut self, events: Tx<TopologyEvent>) {
-        self.channels.push(events);
+    /// Add a subscriber's channel to the fan-out; returns its id, for the
+    /// caller that watches the connection it belongs to.
+    pub fn add(&mut self, events: Tx<TopologyEvent>) -> u64 {
+        let id = self.next;
+        self.next = self.next.wrapping_add(1);
+        self.channels.push((id, events));
+        id
+    }
+
+    /// Drop one subscriber by id. Its channel is closed here, so it no longer
+    /// holds the connection that carried it.
+    pub fn remove(&mut self, id: u64) {
+        self.channels.retain(|(current, _)| *current != id);
     }
 
     /// How many subscribers are currently attached.
@@ -44,10 +56,10 @@ impl Subscribers {
     pub async fn broadcast(&mut self, event: TopologyEvent) -> usize {
         let mut live = Vec::with_capacity(self.channels.len());
         let mut delivered = 0;
-        for channel in std::mem::take(&mut self.channels) {
+        for (id, channel) in std::mem::take(&mut self.channels) {
             if channel.send(event.clone()).await.is_ok() {
                 delivered += 1;
-                live.push(channel);
+                live.push((id, channel));
             }
             // A send error means the consumer is gone — drop the channel.
         }

@@ -21,7 +21,7 @@ use crate::serve::{ServedHub, serve_connection_with};
 /// dropping the serving task would leave peers holding a socket to a hub that no
 /// longer serves. Shutting down explicitly makes "the hub went away" observable,
 /// which is what lets a node start reconnecting (§2.1).
-// implements: fda66701cc60ef81e1ddbcf5463a4d46356cb54e9adf0426d2d4459c102d70ad@977d8dcb461d1f4689411d5595166d1fa3a754653e3d48314cd7ccf733c59b39
+// implements: fda66701cc60ef81e1ddbcf5463a4d46356cb54e9adf0426d2d4459c102d70ad@71f806d54cd4f28a99e79c3ebc8ca213f0d4202dda44890921316b58c298e626
 #[derive(Default)]
 pub(crate) struct LiveConnections {
     /// Every live connection by its own id. An entry is removed when its
@@ -44,6 +44,21 @@ impl Drop for LiveConnections {
             for handle in handles.values() {
                 let _ = handle.shutdown();
             }
+        }
+    }
+}
+
+/// Removes one connection's handle when its serve task ends — normally, on a
+/// panic, or when the listener aborts the task.
+pub(crate) struct ConnectionSlot {
+    pub(crate) handles: Arc<Mutex<HashMap<u64, ConnectionHandle>>>,
+    pub(crate) id: u64,
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        if let Ok(mut handles) = self.handles.lock() {
+            handles.remove(&self.id);
         }
     }
 }
@@ -93,9 +108,15 @@ impl HubListener {
                     let (socket, _peer) = accepted?;
                     let hub = hub.clone();
                     let id = live.next_id();
-                    let handles = Arc::clone(&live.handles);
-                    let settled = Arc::clone(&live.handles);
+                    let slot = ConnectionSlot {
+                        handles: Arc::clone(&live.handles),
+                        id,
+                    };
                     connections.spawn(async move {
+                        let handles = Arc::clone(&slot.handles);
+                        // Released when this task ends, so the socket closes
+                        // with the connection instead of at hub shutdown.
+                        let _slot = slot;
                         // A connection that fails to establish, or ends, is
                         // ordinary — the peer reconnects on its own (§2.1).
                         let _ = serve_connection_with(
@@ -108,11 +129,6 @@ impl HubListener {
                             },
                         )
                         .await;
-                        // The connection has ended: release its handle, and with
-                        // it the socket, instead of holding it until shutdown.
-                        if let Ok(mut handles) = settled.lock() {
-                            handles.remove(&id);
-                        }
                     });
                 }
                 // Reap finished connections so the set cannot grow without bound.

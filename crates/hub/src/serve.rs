@@ -134,20 +134,26 @@ struct NodeIngressHandler {
     auth: ConnectionAuth,
 }
 
-impl NodeIngressHandler {
-    /// Wait for the accept path to publish this connection's handle.
-    async fn connection(&self) -> Result<ConnectionHandle, HubError> {
-        let mut rx = self.connection.clone();
-        loop {
-            if let Some(handle) = rx.borrow().clone() {
-                return Ok(handle);
-            }
-            if rx.changed().await.is_err() {
-                return Err(HubError::Internal(
-                    "connection closed before it was published".to_string(),
-                ));
-            }
+/// Wait for the accept path to publish this connection's handle.
+async fn connection_handle(
+    connection: &watch::Receiver<Option<ConnectionHandle>>,
+) -> Result<ConnectionHandle, HubError> {
+    let mut rx = connection.clone();
+    loop {
+        if let Some(handle) = rx.borrow().clone() {
+            return Ok(handle);
         }
+        if rx.changed().await.is_err() {
+            return Err(HubError::Internal(
+                "connection closed before it was published".to_string(),
+            ));
+        }
+    }
+}
+
+impl NodeIngressHandler {
+    async fn connection(&self) -> Result<ConnectionHandle, HubError> {
+        connection_handle(&self.connection).await
     }
 }
 
@@ -189,8 +195,12 @@ impl NodeIngress for NodeIngressHandler {
             node: registration.node.clone(),
             link: registration.link.clone(),
         };
+        // Hold the lock across both, so the cleanup that runs when the
+        // connection ends cannot see `None` between them and skip the
+        // disconnect (which would leave the registry holding this client).
+        let mut registered = self.registered.lock().await;
         self.hub.register(registration, client).await;
-        *self.registered.lock().await = Some(target);
+        *registered = Some(target);
         Ok(())
     }
 }
@@ -377,6 +387,9 @@ struct ConsumerApiHandler {
     auth: ConnectionAuth,
     session: Option<Arc<Mutex<SessionRegistration>>>,
     peer: Option<ConsumerPeer>,
+    /// The connection this handler serves: a topology subscription is dropped
+    /// with it. Absent on an outbound peer's reverse consumer lane.
+    connection: Option<watch::Receiver<Option<ConnectionHandle>>>,
 }
 
 pub(crate) async fn authenticated_peer_name(
@@ -491,6 +504,22 @@ impl ConsumerApiHandler {
     }
 }
 
+/// Drops one topology subscription when its call ends (or is cancelled).
+struct TopologySubscription {
+    hub: ServedHub,
+    id: u64,
+}
+
+impl Drop for TopologySubscription {
+    fn drop(&mut self) {
+        let hub = self.hub.clone();
+        let id = self.id;
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move { hub.unsubscribe_topology(id).await });
+        }
+    }
+}
+
 impl ConsumerApi for ConsumerApiHandler {
     async fn authenticate(&self, token: String) -> Result<(), HubError> {
         self.auth.authenticate(token)
@@ -515,7 +544,22 @@ impl ConsumerApi for ConsumerApiHandler {
 
     async fn subscribe_topology(&self, events: Tx<TopologyEvent>) -> Result<(), HubError> {
         self.auth.check().await?;
-        self.hub.subscribe(events).await;
+        let id = self.hub.subscribe(events).await;
+        // The stored channel holds this connection's core, so the connection
+        // does not end while it lives. Keep the call in flight — closing the
+        // transport cancels it, and the guard below then drops the subscriber.
+        let _subscription = TopologySubscription {
+            hub: self.hub.clone(),
+            id,
+        };
+        let Some(connection) = &self.connection else {
+            // A reverse peer lane has no watch handle here; its subscription
+            // is pruned by a failed send (and peers carry keepalives).
+            return Ok(());
+        };
+        if let Ok(handle) = connection_handle(connection).await {
+            let _ = handle.closed().await;
+        }
         Ok(())
     }
 
@@ -697,6 +741,7 @@ pub fn peer_consumer_acceptor(hub: &ServedHub, peer: &str) -> impl vox::LaneAcce
         auth: ConnectionAuth::new(hub.auth_token(), hub.auth_trust()),
         session: None,
         peer: Some(ConsumerPeer::Configured(peer.to_string())),
+        connection: None,
     };
     let diagnostics_handler = crate::diagnostics::DiagnosticsApiHandler::new(
         hub.clone(),
@@ -783,6 +828,7 @@ where
         auth,
         session: Some(Arc::clone(&registered_session)),
         peer: Some(ConsumerPeer::Registered(Arc::clone(&registered_peer))),
+        connection: Some(connection.clone()),
     };
     let diagnostics_handler = crate::diagnostics::DiagnosticsApiHandler::new(
         hub.clone(),

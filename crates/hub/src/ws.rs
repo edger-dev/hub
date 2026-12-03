@@ -143,7 +143,10 @@ impl WsHubListener {
                     let (mut socket, _peer) = accepted?;
                     let hub = hub.clone();
                     let id = live.next_id();
-                    let handles = Arc::clone(&live.handles);
+                    let slot = crate::tcp::ConnectionSlot {
+                        handles: Arc::clone(&live.handles),
+                        id,
+                    };
                     connections.spawn(async move {
                         match request(&mut socket).await {
                             Ok(Request::Health) => {
@@ -157,16 +160,14 @@ impl WsHubListener {
                                 let Ok(link) = vox::transport::websocket::WsLink::server(stream).await else {
                                     return;
                                 };
-                                let settled = Arc::clone(&handles);
+                                let handles = Arc::clone(&slot.handles);
+                                let _slot = slot;
                                 let _ = serve_connection_with(hub, link, move |handle| {
                                     if let Ok(mut handles) = handles.lock() {
                                         handles.insert(id, handle);
                                     }
                                 })
                                 .await;
-                                if let Ok(mut handles) = settled.lock() {
-                                    handles.remove(&id);
-                                }
                             }
                         }
                     });

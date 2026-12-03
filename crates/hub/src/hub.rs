@@ -171,8 +171,13 @@ impl<T: Clone> Hub<T> {
     }
 
     /// Attach a consumer to the live topology tail (§2.6).
-    pub async fn subscribe(&self, events: Tx<hub_protocol::TopologyEvent>) {
-        self.inner.lock().await.subscribers.add(events);
+    pub async fn subscribe(&self, events: Tx<hub_protocol::TopologyEvent>) -> u64 {
+        self.inner.lock().await.subscribers.add(events)
+    }
+
+    /// Drop one topology subscriber; its connection, if any, is then free.
+    pub async fn unsubscribe_topology(&self, id: u64) {
+        self.inner.lock().await.subscribers.remove(id);
     }
 
     /// Resolve a routing target to the handle that should answer it (§2.5).
