@@ -1,0 +1,2 @@
+{"@schema":"kinora-commit-archive-v1"}
+{"event_kind":"store","kind":"markdown","id":"fda66701cc60ef81e1ddbcf5463a4d46356cb54e9adf0426d2d4459c102d70ad","hash":"71f806d54cd4f28a99e79c3ebc8ca213f0d4202dda44890921316b58c298e626","parents":["977d8dcb461d1f4689411d5595166d1fa3a754653e3d48314cd7ccf733c59b39"],"ts":"2026-12-03T10:18:52.718569663Z","author":"YJ Park","provenance":"kudo-design","metadata":{"name":"hub::connection::idle-inbound-is-reaped","status::active":"true"}}
