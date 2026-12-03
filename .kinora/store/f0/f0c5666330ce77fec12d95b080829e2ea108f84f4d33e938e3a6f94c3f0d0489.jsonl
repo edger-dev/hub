@@ -1,0 +1,3 @@
+{"@schema":"kinora-commit-archive-v1"}
+{"event_kind":"assign","kind":"kin::assign","id":"fda66701cc60ef81e1ddbcf5463a4d46356cb54e9adf0426d2d4459c102d70ad","hash":"fda66701cc60ef81e1ddbcf5463a4d46356cb54e9adf0426d2d4459c102d70ad","parents":[],"ts":"2026-12-03T09:50:13.471724025Z","author":"YJ Park","provenance":"kudo-design","metadata":{"kin::target_root":"specs"}}
+{"event_kind":"store","kind":"markdown","id":"fda66701cc60ef81e1ddbcf5463a4d46356cb54e9adf0426d2d4459c102d70ad","hash":"fda66701cc60ef81e1ddbcf5463a4d46356cb54e9adf0426d2d4459c102d70ad","parents":[],"ts":"2026-12-03T09:50:13.471724025Z","author":"YJ Park","provenance":"kudo-design","metadata":{"name":"hub::connection::idle-inbound-is-reaped","status::active":"true"}}
