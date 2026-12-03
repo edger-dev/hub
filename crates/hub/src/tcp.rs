@@ -41,6 +41,7 @@ impl Drop for LiveConnections {
 pub struct HubListener {
     listener: TcpListener,
     local_addr: SocketAddr,
+    keepalive: vox::ConnectionKeepaliveConfig,
 }
 
 impl HubListener {
@@ -52,12 +53,23 @@ impl HubListener {
         Ok(Self {
             listener,
             local_addr,
+            keepalive: vox::ConnectionKeepaliveConfig {
+                ping_interval: crate::serve::CONNECTION_KEEPALIVE,
+                pong_timeout: crate::serve::CONNECTION_KEEPALIVE,
+            },
         })
     }
 
     /// The address actually bound — the one nodes should dial.
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
+    }
+
+    /// Use this keepalive for accepted connections instead of the default
+    /// (mainly to shorten it in tests).
+    pub fn with_keepalive(mut self, keepalive: vox::ConnectionKeepaliveConfig) -> Self {
+        self.keepalive = keepalive;
+        self
     }
 
     /// Accept and serve connections until the listener errors.
@@ -79,12 +91,14 @@ impl HubListener {
                     let (socket, _peer) = accepted?;
                     let hub = hub.clone();
                     let handles = Arc::clone(&live.handles);
+                    let keepalive = self.keepalive;
                     connections.spawn(async move {
                         // A connection that fails to establish, or ends, is
                         // ordinary — the peer reconnects on its own (§2.1).
                         let _ = serve_connection_with(
                             hub,
                             vox::transport::tcp::StreamLink::tcp(socket),
+                            keepalive,
                             move |handle| {
                                 if let Ok(mut handles) = handles.lock() {
                                     handles.push(handle);

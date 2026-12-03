@@ -156,7 +156,14 @@ impl WsHubListener {
                                 let Ok(link) = vox::transport::websocket::WsLink::server(stream).await else {
                                     return;
                                 };
-                                let _ = serve_connection_with(hub, link, move |handle| {
+                                let _ = serve_connection_with(
+                                    hub,
+                                    link,
+                                    vox::ConnectionKeepaliveConfig {
+                                        ping_interval: crate::serve::CONNECTION_KEEPALIVE,
+                                        pong_timeout: crate::serve::CONNECTION_KEEPALIVE,
+                                    },
+                                    move |handle| {
                                     if let Ok(mut handles) = handles.lock() {
                                         handles.push(handle);
                                     }

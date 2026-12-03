@@ -735,8 +735,23 @@ where
     L::Tx: Send + 'static,
     L::Rx: Send + 'static,
 {
-    serve_connection_with(hub, link, |_| {}).await
+    serve_connection_with(
+        hub,
+        link,
+        vox::ConnectionKeepaliveConfig {
+            ping_interval: CONNECTION_KEEPALIVE,
+            pong_timeout: CONNECTION_KEEPALIVE,
+        },
+        |_| {},
+    )
+    .await
 }
+
+/// How often an accepted connection pings, and how long it waits for a pong.
+/// The outbound peer dials use the same figure; an idle inbound consumer would
+/// otherwise never learn its client vanished.
+// implements: fda66701cc60ef81e1ddbcf5463a4d46356cb54e9adf0426d2d4459c102d70ad@fda66701cc60ef81e1ddbcf5463a4d46356cb54e9adf0426d2d4459c102d70ad
+pub const CONNECTION_KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// As [`serve_connection`], but hands the established [`ConnectionHandle`] to
 /// `on_handle` first.
@@ -747,6 +762,7 @@ where
 pub async fn serve_connection_with<L>(
     hub: ServedHub,
     link: L,
+    keepalive: vox::ConnectionKeepaliveConfig,
     on_handle: impl FnOnce(ConnectionHandle),
 ) -> Result<(), vox::ConnectionError>
 where
@@ -829,6 +845,7 @@ where
 
     let handle = vox::acceptor_on(link)
         .on_lane(acceptor)
+        .keepalive(keepalive)
         .establish_connection()
         .await?;
 

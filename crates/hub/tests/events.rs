@@ -4,11 +4,12 @@
 //!
 //! implements: 19983ca5288dc57fe00341ecd0dc00c1c97138a2312cd965a1b86acc9f2e01a8@c80bd1aa79624551fdf589040d97c790dc5c651c88db9a771399a2038aa0b9e6
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hub::{HubListener, ServedHub};
 use hub_protocol::HubEvent;
 use hub_protocol::service::ConsumerApiClient;
+use tokio::net::TcpStream;
 
 async fn consumer_for(addr: &str) -> ConsumerApiClient {
     let socket = tokio::net::TcpStream::connect(addr).await.expect("connect");
@@ -186,4 +187,69 @@ async fn the_hubs_topics_and_oversized_payloads_are_refused() {
     );
     let big = vec![0u8; hub_protocol::MAX_EVENT_PAYLOAD + 1];
     assert!(publisher.publish(event("kudo/x", &big)).await.is_err());
+}
+
+/// A subscriber whose client vanishes while idle is reaped: the hub learns the
+/// connection is gone without an event to send. Its receive side is held here,
+/// so a failed send cannot be what reaps it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_idle_subscriber_that_disconnects_is_reaped() {
+    let quick = vox::ConnectionKeepaliveConfig {
+        ping_interval: Duration::from_millis(100),
+        pong_timeout: Duration::from_millis(100),
+    };
+    let listener = HubListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind")
+        .with_keepalive(quick);
+    let addr = listener.local_addr().to_string();
+    tokio::spawn(async move { listener.serve(ServedHub::new()).await });
+
+    let publisher = consumer_for(&addr).await;
+
+    let socket = TcpStream::connect(&addr).await.expect("connect");
+    let connection = vox::initiator_on(vox::transport::tcp::StreamLink::tcp(socket))
+        .establish_connection()
+        .await
+        .expect("consumer establish");
+    let consumer: ConsumerApiClient = connection.open_lane().await.expect("lane");
+    let (tx, mut rx) = vox::channel::<HubEvent>();
+    let subscription = tokio::spawn(async move {
+        let _ = consumer.subscribe_events("gone/".to_owned(), tx).await;
+    });
+    let hello = owned(
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the hub answers")
+            .expect("a value")
+            .expect("an event"),
+    );
+    assert_eq!(hello.topic, hub_protocol::SUBSCRIBED_TOPIC);
+    assert_eq!(
+        publisher
+            .publish(event("gone/x", b""))
+            .await
+            .expect("publish"),
+        1
+    );
+
+    // The client vanishes while the subscription is idle.
+    connection.shutdown().expect("shut the client down");
+    subscription.abort();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let reached = publisher
+            .publish(event("gone/x", b""))
+            .await
+            .expect("publish");
+        if reached == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the idle subscriber was never reaped"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
