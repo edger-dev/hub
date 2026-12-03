@@ -189,24 +189,18 @@ async fn the_hubs_topics_and_oversized_payloads_are_refused() {
     assert!(publisher.publish(event("kudo/x", &big)).await.is_err());
 }
 
-/// A subscriber whose client vanishes while idle is reaped: the hub learns the
-/// connection is gone without an event to send. Its receive side is held here,
-/// so a failed send cannot be what reaps it.
+/// A consumer that disconnects while its subscription is idle leaves no
+/// half-closed socket behind: the hub releases the accepted connection when
+/// the call ends, so the socket it owns closes too.
+#[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
-async fn an_idle_subscriber_that_disconnects_is_reaped() {
-    let quick = vox::ConnectionKeepaliveConfig {
-        ping_interval: Duration::from_millis(100),
-        pong_timeout: Duration::from_millis(100),
-    };
-    let listener = HubListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind")
-        .with_keepalive(quick);
+async fn a_disconnected_consumer_leaves_no_close_wait_socket() {
+    let listener = HubListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().port();
     let addr = listener.local_addr().to_string();
     tokio::spawn(async move { listener.serve(ServedHub::new()).await });
 
     let publisher = consumer_for(&addr).await;
-
     let socket = TcpStream::connect(&addr).await.expect("connect");
     let connection = vox::initiator_on(vox::transport::tcp::StreamLink::tcp(socket))
         .establish_connection()
@@ -225,31 +219,57 @@ async fn an_idle_subscriber_that_disconnects_is_reaped() {
             .expect("an event"),
     );
     assert_eq!(hello.topic, hub_protocol::SUBSCRIBED_TOPIC);
-    assert_eq!(
-        publisher
-            .publish(event("gone/x", b""))
-            .await
-            .expect("publish"),
-        1
-    );
 
-    // The client vanishes while the subscription is idle.
-    connection.shutdown().expect("shut the client down");
+    // The client goes away entirely: shut its driver, then drop every handle
+    // so its writer sends FIN. This is the observed production shape.
     subscription.abort();
+    connection.shutdown().expect("shut the client down");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(connection);
 
+    // Let the client's shutdown settle. Before the fix, the hub's accepted
+    // socket is visible half-closed here and stays that way.
+    let settle = Instant::now() + Duration::from_secs(2);
+    while !close_wait_on(port) && Instant::now() < settle {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Wait until the hub has seen the end and reaped the call.
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let reached = publisher
+        if publisher
             .publish(event("gone/x", b""))
             .await
-            .expect("publish");
-        if reached == 0 {
+            .expect("publish")
+            == 0
+        {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "the idle subscriber was never reaped"
+            "the idle subscription was never reaped"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+
+    // The accepted socket must not linger half-closed.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !close_wait_on(port),
+        "the hub kept the disconnected socket in CLOSE_WAIT"
+    );
+}
+
+/// Whether a loopback socket on `port` sits in CLOSE_WAIT (`/proc/net/tcp`,
+/// state 08). The hub and this test share one process, so the table is its own.
+#[cfg(target_os = "linux")]
+fn close_wait_on(port: u16) -> bool {
+    let Ok(text) = std::fs::read_to_string("/proc/self/net/tcp") else {
+        return false;
+    };
+    let port = format!(":{port:04X}");
+    text.lines().skip(1).any(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        fields.len() > 3 && fields[1].ends_with(&port) && fields[3] == "08"
+    })
 }

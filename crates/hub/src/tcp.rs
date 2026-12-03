@@ -4,8 +4,10 @@
 //! (§2.1, §2.4). Each accepted connection is served on its own task, so one
 //! peer's disconnect never disturbs another's.
 
+use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::net::TcpListener;
@@ -19,15 +21,27 @@ use crate::serve::{ServedHub, serve_connection_with};
 /// dropping the serving task would leave peers holding a socket to a hub that no
 /// longer serves. Shutting down explicitly makes "the hub went away" observable,
 /// which is what lets a node start reconnecting (§2.1).
+// implements: fda66701cc60ef81e1ddbcf5463a4d46356cb54e9adf0426d2d4459c102d70ad@977d8dcb461d1f4689411d5595166d1fa3a754653e3d48314cd7ccf733c59b39
 #[derive(Default)]
 pub(crate) struct LiveConnections {
-    pub(crate) handles: Arc<Mutex<Vec<ConnectionHandle>>>,
+    /// Every live connection by its own id. An entry is removed when its
+    /// connection ends, so the handle (which owns the socket) is released and
+    /// a client that went away does not leave a CLOSE_WAIT socket behind.
+    pub(crate) handles: Arc<Mutex<HashMap<u64, ConnectionHandle>>>,
+    next: Arc<AtomicU64>,
+}
+
+impl LiveConnections {
+    /// The id for one accepted connection.
+    pub(crate) fn next_id(&self) -> u64 {
+        self.next.fetch_add(1, Ordering::Relaxed)
+    }
 }
 
 impl Drop for LiveConnections {
     fn drop(&mut self) {
         if let Ok(handles) = self.handles.lock() {
-            for handle in handles.iter() {
+            for handle in handles.values() {
                 let _ = handle.shutdown();
             }
         }
@@ -41,7 +55,6 @@ impl Drop for LiveConnections {
 pub struct HubListener {
     listener: TcpListener,
     local_addr: SocketAddr,
-    keepalive: vox::ConnectionKeepaliveConfig,
 }
 
 impl HubListener {
@@ -53,23 +66,12 @@ impl HubListener {
         Ok(Self {
             listener,
             local_addr,
-            keepalive: vox::ConnectionKeepaliveConfig {
-                ping_interval: crate::serve::CONNECTION_KEEPALIVE,
-                pong_timeout: crate::serve::CONNECTION_KEEPALIVE,
-            },
         })
     }
 
     /// The address actually bound — the one nodes should dial.
     pub fn local_addr(&self) -> SocketAddr {
         self.local_addr
-    }
-
-    /// Use this keepalive for accepted connections instead of the default
-    /// (mainly to shorten it in tests).
-    pub fn with_keepalive(mut self, keepalive: vox::ConnectionKeepaliveConfig) -> Self {
-        self.keepalive = keepalive;
-        self
     }
 
     /// Accept and serve connections until the listener errors.
@@ -90,22 +92,27 @@ impl HubListener {
                 accepted = self.listener.accept() => {
                     let (socket, _peer) = accepted?;
                     let hub = hub.clone();
+                    let id = live.next_id();
                     let handles = Arc::clone(&live.handles);
-                    let keepalive = self.keepalive;
+                    let settled = Arc::clone(&live.handles);
                     connections.spawn(async move {
                         // A connection that fails to establish, or ends, is
                         // ordinary — the peer reconnects on its own (§2.1).
                         let _ = serve_connection_with(
                             hub,
                             vox::transport::tcp::StreamLink::tcp(socket),
-                            keepalive,
                             move |handle| {
                                 if let Ok(mut handles) = handles.lock() {
-                                    handles.push(handle);
+                                    handles.insert(id, handle);
                                 }
                             },
                         )
                         .await;
+                        // The connection has ended: release its handle, and with
+                        // it the socket, instead of holding it until shutdown.
+                        if let Ok(mut handles) = settled.lock() {
+                            handles.remove(&id);
+                        }
                     });
                 }
                 // Reap finished connections so the set cannot grow without bound.
