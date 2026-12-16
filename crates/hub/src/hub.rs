@@ -120,17 +120,23 @@ impl<T: Clone> Hub<T> {
     }
 
     /// Register a link and broadcast the topology change it implies (§2.1, §2.6).
-    pub async fn register(&self, registration: Registration, handle: T) {
+    ///
+    /// Returns the registration token that [`Hub::disconnect`] requires so a
+    /// stale connection's teardown cannot remove a newer registration.
+    pub async fn register(&self, registration: Registration, handle: T) -> u64 {
         let mut inner = self.inner.lock().await;
-        if let Some(event) = inner.registry.register(registration, handle) {
+        let (id, event) = inner.registry.register(registration, handle);
+        if let Some(event) = event {
             inner.subscribers.broadcast(event).await;
         }
+        id
     }
 
-    /// Drop a link and broadcast the topology change it implies (§2.6).
-    pub async fn disconnect(&self, target: &NodeLink) {
+    /// Drop a link if `registration` still matches the current entry, and
+    /// broadcast the topology change it implies (§2.6).
+    pub async fn disconnect(&self, target: &NodeLink, registration: u64) {
         let mut inner = self.inner.lock().await;
-        if let Some(event) = inner.registry.remove(target) {
+        if let Some(event) = inner.registry.remove(target, registration) {
             inner.subscribers.broadcast(event).await;
         }
     }

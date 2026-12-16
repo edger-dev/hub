@@ -22,6 +22,9 @@ pub struct LinkEntry<T> {
     pub agent_version: String,
     /// How to call this link back (a `NodeService` client in production).
     pub handle: T,
+    /// Monotonic token identifying the connection that installed this entry,
+    /// so a stale connection's teardown cannot remove a newer registration.
+    pub registration: u64,
 }
 
 /// The connected mesh, keyed by node then link.
@@ -31,6 +34,7 @@ pub struct LinkEntry<T> {
 #[derive(Debug)]
 pub struct Registry<T> {
     nodes: BTreeMap<NodeId, BTreeMap<LinkLabel, LinkEntry<T>>>,
+    next_registration: u64,
 }
 
 impl<T> Default for Registry<T> {
@@ -44,25 +48,34 @@ impl<T> Registry<T> {
     pub fn new() -> Self {
         Self {
             nodes: BTreeMap::new(),
+            next_registration: 1,
         }
     }
 
-    /// Record a link's registration, returning the topology change it implies.
+    /// Record a link's registration, returning its unique registration token
+    /// and the topology change it implies.
     ///
     /// Re-registration by an already-known `(node, link)` is expected reconnect
     /// churn, not an error (§2.4): the entry is replaced and no event is emitted,
     /// since nothing about the *topology* changed.
-    pub fn register(&mut self, registration: Registration, handle: T) -> Option<TopologyEvent> {
+    pub fn register(
+        &mut self,
+        registration: Registration,
+        handle: T,
+    ) -> (u64, Option<TopologyEvent>) {
         let Registration {
             node,
             link,
             connectors,
             agent_version,
         } = registration;
+        let id = self.next_registration;
+        self.next_registration = self.next_registration.wrapping_add(1);
         let entry = LinkEntry {
             connectors,
             agent_version,
             handle,
+            registration: id,
         };
         let link_info = LinkInfo {
             link: link.clone(),
@@ -73,7 +86,7 @@ impl<T> Registry<T> {
         let is_first_link = links.is_empty();
         let replaced = links.insert(link, entry).is_some();
 
-        if is_first_link {
+        let event = if is_first_link {
             // The node just became visible (§2.6).
             Some(TopologyEvent::NodeConnected(NodeInfo {
                 node,
@@ -84,14 +97,23 @@ impl<T> Registry<T> {
             None
         } else {
             Some(TopologyEvent::LinkConnected(node, link_info))
-        }
+        };
+        (id, event)
     }
 
-    /// Drop one link, returning the topology change it implies.
+    /// Drop one link if `registration` still matches the currently stored entry,
+    /// returning the topology change it implies.
     ///
-    /// The node disappears with its last link (§2.6).
-    pub fn remove(&mut self, target: &NodeLink) -> Option<TopologyEvent> {
+    /// A stale connection whose entry was already replaced by a newer
+    /// registration is a no-op. The node disappears with its last link (§2.6).
+    pub fn remove(&mut self, target: &NodeLink, registration: u64) -> Option<TopologyEvent> {
         let links = self.nodes.get_mut(&target.node)?;
+        if links
+            .get(&target.link)
+            .is_none_or(|entry| entry.registration != registration)
+        {
+            return None;
+        }
         links.remove(&target.link)?;
         if links.is_empty() {
             self.nodes.remove(&target.node);
@@ -170,7 +192,7 @@ mod tests {
     #[test]
     fn first_link_makes_the_node_appear() {
         let mut reg = Registry::new();
-        let event = reg.register(registration("alpha", LinkLabel::stable()), 1);
+        let (_, event) = reg.register(registration("alpha", LinkLabel::stable()), 1);
         match event {
             Some(TopologyEvent::NodeConnected(info)) => {
                 assert_eq!(info.node, NodeId("alpha".to_string()));
@@ -184,7 +206,7 @@ mod tests {
     fn a_second_link_is_a_link_event_under_the_same_node() {
         let mut reg = Registry::new();
         reg.register(registration("alpha", LinkLabel::stable()), 1);
-        let event = reg.register(registration("alpha", LinkLabel::dev()), 2);
+        let (_, event) = reg.register(registration("alpha", LinkLabel::dev()), 2);
         match event {
             Some(TopologyEvent::LinkConnected(node, info)) => {
                 assert_eq!(node, NodeId("alpha".to_string()));
@@ -198,8 +220,9 @@ mod tests {
     #[test]
     fn re_registration_is_accepted_churn_not_an_event() {
         let mut reg = Registry::new();
-        reg.register(registration("alpha", LinkLabel::stable()), 1);
-        let event = reg.register(registration("alpha", LinkLabel::stable()), 2);
+        let (first, _) = reg.register(registration("alpha", LinkLabel::stable()), 1);
+        let (second, event) = reg.register(registration("alpha", LinkLabel::stable()), 2);
+        assert_ne!(first, second, "each registration gets a distinct token");
         assert!(event.is_none(), "a reconnect changes no topology");
         // ...but the handle is refreshed to the new connection.
         let entry = reg
@@ -210,22 +233,53 @@ mod tests {
     }
 
     #[test]
+    fn stale_registration_remove_does_not_drop_replacement() {
+        let mut reg = Registry::new();
+        let (first, _) = reg.register(registration("alpha", LinkLabel::stable()), 1);
+        let (second, _) = reg.register(registration("alpha", LinkLabel::stable()), 2);
+        let target = NodeLink {
+            node: NodeId("alpha".to_string()),
+            link: LinkLabel::stable(),
+        };
+
+        assert!(
+            reg.remove(&target, first).is_none(),
+            "stale teardown must not emit an event"
+        );
+        let entry = reg
+            .resolve(&LinkSelector::node(NodeId("alpha".to_string())))
+            .unwrap()
+            .1;
+        assert_eq!(entry.handle, 2, "replacement handle stays registered");
+
+        let event = reg.remove(&target, second);
+        assert!(matches!(event, Some(TopologyEvent::NodeDisconnected(_))));
+        assert!(reg.is_empty());
+    }
+
+    #[test]
     fn node_disappears_with_its_last_link() {
         let mut reg = Registry::new();
-        reg.register(registration("alpha", LinkLabel::stable()), 1);
-        reg.register(registration("alpha", LinkLabel::dev()), 2);
+        let (stable_id, _) = reg.register(registration("alpha", LinkLabel::stable()), 1);
+        let (dev_id, _) = reg.register(registration("alpha", LinkLabel::dev()), 2);
 
-        let event = reg.remove(&NodeLink {
-            node: NodeId("alpha".to_string()),
-            link: LinkLabel::dev(),
-        });
+        let event = reg.remove(
+            &NodeLink {
+                node: NodeId("alpha".to_string()),
+                link: LinkLabel::dev(),
+            },
+            dev_id,
+        );
         assert!(matches!(event, Some(TopologyEvent::LinkDisconnected(_))));
         assert!(!reg.is_empty(), "stable link still connected");
 
-        let event = reg.remove(&NodeLink {
-            node: NodeId("alpha".to_string()),
-            link: LinkLabel::stable(),
-        });
+        let event = reg.remove(
+            &NodeLink {
+                node: NodeId("alpha".to_string()),
+                link: LinkLabel::stable(),
+            },
+            stable_id,
+        );
         assert!(matches!(event, Some(TopologyEvent::NodeDisconnected(_))));
         assert!(reg.is_empty(), "node vanished with its last link");
     }
@@ -233,10 +287,13 @@ mod tests {
     #[test]
     fn removing_an_unknown_link_is_a_no_op() {
         let mut reg: Registry<u8> = Registry::new();
-        let event = reg.remove(&NodeLink {
-            node: NodeId("ghost".to_string()),
-            link: LinkLabel::stable(),
-        });
+        let event = reg.remove(
+            &NodeLink {
+                node: NodeId("ghost".to_string()),
+                link: LinkLabel::stable(),
+            },
+            1,
+        );
         assert!(event.is_none());
     }
 

@@ -120,6 +120,11 @@ impl ConnectionAuth {
     }
 }
 
+enum NodeRegistration {
+    Open(Option<(NodeLink, u64)>),
+    Closed,
+}
+
 /// Handles `NodeIngress` for **one** node connection.
 ///
 /// The dispatcher must exist before `establish_connection()` returns the handle,
@@ -130,7 +135,7 @@ struct NodeIngressHandler {
     hub: ServedHub,
     connection: watch::Receiver<Option<ConnectionHandle>>,
     /// What this connection registered, so the accept path can retire it on close.
-    registered: Arc<Mutex<Option<NodeLink>>>,
+    registered: Arc<Mutex<NodeRegistration>>,
     auth: ConnectionAuth,
 }
 
@@ -199,8 +204,13 @@ impl NodeIngress for NodeIngressHandler {
         // connection ends cannot see `None` between them and skip the
         // disconnect (which would leave the registry holding this client).
         let mut registered = self.registered.lock().await;
-        self.hub.register(registration, client).await;
-        *registered = Some(target);
+        let NodeRegistration::Open(slot) = &mut *registered else {
+            return Err(HubError::Rejected("node connection is closed".into()));
+        };
+        let registration_id = self.hub.register(registration, client).await;
+        if let Some((previous, previous_id)) = slot.replace((target, registration_id)) {
+            self.hub.disconnect(&previous, previous_id).await;
+        }
         Ok(())
     }
 }
@@ -800,7 +810,7 @@ where
     L::Rx: Send + 'static,
 {
     let (publish, connection) = watch::channel(None);
-    let registered = Arc::new(Mutex::new(None));
+    let registered = Arc::new(Mutex::new(NodeRegistration::Open(None)));
     let registered_peer = Arc::new(Mutex::new(ReverseRegistration::Open(None)));
     let registered_session = Arc::new(Mutex::new(SessionRegistration::Open(None)));
     let auth = ConnectionAuth::new(hub.auth_token(), hub.auth_trust());
@@ -885,8 +895,9 @@ where
     handle.closed().await;
 
     // The link is gone — discovery must reflect that (§2.6).
-    if let Some(target) = registered.lock().await.take() {
-        hub.disconnect(&target).await;
+    let node = std::mem::replace(&mut *registered.lock().await, NodeRegistration::Closed);
+    if let NodeRegistration::Open(Some((target, registration_id))) = node {
+        hub.disconnect(&target, registration_id).await;
     }
     let reverse = std::mem::replace(
         &mut *registered_peer.lock().await,
