@@ -1,0 +1,3 @@
+{"@schema":"kinora-commit-archive-v1"}
+{"event_kind":"store","kind":"markdown","id":"878471e81b342436c74a3c7156ab7c5801d171bf191bf9f9a6409aa311696bb5","hash":"878471e81b342436c74a3c7156ab7c5801d171bf191bf9f9a6409aa311696bb5","parents":[],"ts":"2026-12-16T06:48:29.793859286Z","author":"YJ Park","provenance":"kudo-design","metadata":{"name":"hub::task::node-registration-resilience","status::resolved":"true"}}
+{"event_kind":"assign","kind":"kin::assign","id":"878471e81b342436c74a3c7156ab7c5801d171bf191bf9f9a6409aa311696bb5","hash":"878471e81b342436c74a3c7156ab7c5801d171bf191bf9f9a6409aa311696bb5","parents":[],"ts":"2026-12-16T06:48:29.793859286Z","author":"YJ Park","provenance":"kudo-design","metadata":{"kin::target_root":"tasks"}}
