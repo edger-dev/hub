@@ -8,14 +8,15 @@
 // implements: d661c899202c18f1d5a968f14d5c87a9d6b422aa62e450dd2134a1c1bfdec4cc@d661c899202c18f1d5a968f14d5c87a9d6b422aa62e450dd2134a1c1bfdec4cc
 
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
-use std::sync::Arc;
+use hub_protocol::service::ConsumerApiClient;
+use vox::{ConnectionHandle, Link};
 
 use crate::config::NodeConfig;
 use crate::connector::Connectors;
 use crate::dial::{DialError, serve_and_register_with};
-use vox::Link;
 
 /// Bounded exponential backoff between dial attempts.
 ///
@@ -154,7 +155,7 @@ pub async fn run_with_self_check<L, Dial, DialFut, Sleep, SleepFut, Observe>(
     config: &NodeConfig,
     connectors: Arc<Connectors>,
     backoff: &Backoff,
-    _self_check: &SelfCheck,
+    self_check: &SelfCheck,
     mut dial: Dial,
     mut sleep: Sleep,
     mut observe: Observe,
@@ -190,8 +191,9 @@ pub async fn run_with_self_check<L, Dial, DialFut, Sleep, SleepFut, Observe>(
         match serve_and_register_with(link, config, Arc::clone(&connectors)).await {
             Ok(connection) => {
                 failures = 0;
-                // Hold the connection until the hub goes away, then re-dial.
-                connection.closed().await;
+                // Hold the connection until the hub goes away or the periodic
+                // self-check confirms our registration was dropped, then re-dial.
+                hold_until_dropped(&connection, config, self_check).await;
                 if !observe(DialOutcome::ConnectedThenDropped) {
                     return;
                 }
@@ -200,6 +202,77 @@ pub async fn run_with_self_check<L, Dial, DialFut, Sleep, SleepFut, Observe>(
                 failures = failures.saturating_add(1);
                 if !observe(DialOutcome::Failed(error)) {
                     return;
+                }
+            }
+        }
+    }
+}
+
+/// Wait for `connection` to close, periodically checking `local_topology` on a
+/// `ConsumerApi` lane so a registration dropped while the link stays up still
+/// triggers a clean redial.
+///
+/// Transient RPC errors and timeouts are treated as unknown (they do not count
+/// toward `max_misses` and do not tear down a healthy link); a dead transport
+/// is caught by vox's connection keepalive.
+async fn hold_until_dropped(
+    connection: &ConnectionHandle,
+    config: &NodeConfig,
+    self_check: &SelfCheck,
+) {
+    let threshold = self_check.max_misses.max(1);
+    let mut consumer: Option<ConsumerApiClient> = None;
+    let mut misses: u32 = 0;
+    let mut ticker = tokio::time::interval(self_check.interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Skip the immediate first tick so we wait one full interval after register.
+    ticker.tick().await;
+
+    loop {
+        tokio::select! {
+            _ = connection.closed() => return,
+            _ = ticker.tick() => {
+                if consumer.is_none() {
+                    match tokio::time::timeout(
+                        self_check.timeout,
+                        connection.open_lane::<ConsumerApiClient>(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(client)) => consumer = Some(client),
+                        Ok(Err(_)) | Err(_) => continue,
+                    }
+                }
+                let Some(client) = consumer.as_ref() else {
+                    continue;
+                };
+                match tokio::time::timeout(self_check.timeout, client.local_topology()).await {
+                    Ok(Ok(snapshot)) => {
+                        let present = snapshot.nodes.iter().any(|n| {
+                            n.node == config.node
+                                && n.links.iter().any(|l| l.link == config.link)
+                        });
+                        if present {
+                            misses = 0;
+                        } else {
+                            misses = misses.saturating_add(1);
+                            if misses >= threshold {
+                                let _ = connection.shutdown();
+                                let _ = tokio::time::timeout(
+                                    self_check.timeout,
+                                    connection.closed(),
+                                )
+                                .await;
+                                return;
+                            }
+                        }
+                    }
+                    Ok(Err(_)) | Err(_) => {
+                        // Transient failure or timeout: treat as unknown so a
+                        // healthy link is not torn down. Drop the lane handle
+                        // so the next tick can open a fresh one if needed.
+                        consumer = None;
+                    }
                 }
             }
         }

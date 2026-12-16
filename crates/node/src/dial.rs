@@ -8,10 +8,15 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use hub_protocol::HubError;
 use hub_protocol::service::{NodeIngressClient, NodeServiceDispatcher};
 use vox::{ConnectionHandle, Link};
+
+/// A hub that stops answering keepalive pings is dropped within about twice this,
+/// matching the hub's outbound peer keepalive (`peers.rs`).
+const KEEPALIVE: Duration = Duration::from_secs(10);
 
 use crate::config::NodeConfig;
 use crate::connector::Connectors;
@@ -77,6 +82,10 @@ where
 
     let connection = vox::initiator_on(link)
         .on_lane(NodeServiceDispatcher::new(daemon))
+        .keepalive(vox::ConnectionKeepaliveConfig {
+            ping_interval: KEEPALIVE,
+            pong_timeout: KEEPALIVE,
+        })
         .establish_connection()
         .await
         .map_err(|e| DialError::Establish(format!("{e:?}")))?;
