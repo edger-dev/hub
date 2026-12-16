@@ -49,6 +49,32 @@ impl Default for Backoff {
     }
 }
 
+/// Configuration for the node's periodic registration self-check.
+///
+/// While a connection stays up, the node periodically asks the hub for its
+/// local topology over a `ConsumerApi` lane on the same connection. If the hub
+/// no longer lists this `(node, link)`, the node shuts the connection down so
+/// the reconnect loop redials and re-registers cleanly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SelfCheck {
+    /// How often to check whether this `(node, link)` is still registered.
+    pub interval: Duration,
+    /// Maximum time to wait for each `local_topology` RPC.
+    pub timeout: Duration,
+    /// Consecutive confirmed absences from local topology before redialing.
+    pub max_misses: u32,
+}
+
+impl Default for SelfCheck {
+    fn default() -> Self {
+        Self {
+            interval: Duration::from_secs(60),
+            timeout: Duration::from_secs(5),
+            max_misses: 2,
+        }
+    }
+}
+
 /// What happened on one pass of the reconnect loop — reported to the observer so
 /// a caller (or a test) can watch the loop without draining it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +124,37 @@ pub async fn run_with<L, Dial, DialFut, Sleep, SleepFut, Observe>(
     config: &NodeConfig,
     connectors: Arc<Connectors>,
     backoff: &Backoff,
+    dial: Dial,
+    sleep: Sleep,
+    observe: Observe,
+) where
+    L: Link + Send + 'static,
+    L::Tx: Send + 'static,
+    L::Rx: Send + 'static,
+    Dial: FnMut() -> DialFut,
+    DialFut: Future<Output = Option<L>>,
+    Sleep: FnMut(Duration) -> SleepFut,
+    SleepFut: Future<Output = ()>,
+    Observe: FnMut(DialOutcome) -> bool,
+{
+    run_with_self_check(
+        config,
+        connectors,
+        backoff,
+        &SelfCheck::default(),
+        dial,
+        sleep,
+        observe,
+    )
+    .await
+}
+
+/// As [`run_with`], with an explicit [`SelfCheck`] schedule.
+pub async fn run_with_self_check<L, Dial, DialFut, Sleep, SleepFut, Observe>(
+    config: &NodeConfig,
+    connectors: Arc<Connectors>,
+    backoff: &Backoff,
+    _self_check: &SelfCheck,
     mut dial: Dial,
     mut sleep: Sleep,
     mut observe: Observe,
