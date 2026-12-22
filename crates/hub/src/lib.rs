@@ -14,8 +14,10 @@ pub mod discovery;
 pub mod events;
 #[allow(clippy::module_inception)]
 pub mod hub;
+pub mod mirror;
 pub mod peers;
 pub mod registry;
+pub mod retained;
 pub mod serve;
 mod sessions;
 pub mod tcp;
@@ -26,6 +28,7 @@ pub use events::EventSubscribers;
 pub use hub::Hub;
 pub use peers::{AccessServiceToken, Dialer, Peers, parse_peers, peer_dialer, tcp_dialer};
 pub use registry::{LinkEntry, Registry};
+pub use retained::{RetainedEntry, RetainedStore};
 pub use serve::{ServedHub, serve_connection};
 pub use tcp::{HubListener, serve_tcp};
 pub use ws::WsHubListener;

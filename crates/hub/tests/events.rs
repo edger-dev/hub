@@ -51,10 +51,7 @@ async fn subscribed(addr: &str, prefix: &str) -> vox::Rx<HubEvent> {
 }
 
 fn event(topic: &str, payload: &[u8]) -> HubEvent {
-    HubEvent {
-        topic: topic.to_string(),
-        payload: payload.to_vec(),
-    }
+    HubEvent::new(topic, payload)
 }
 
 #[tokio::test(flavor = "multi_thread")]

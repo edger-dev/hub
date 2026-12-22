@@ -71,6 +71,11 @@ impl<T: Clone> Hub<T> {
         }
     }
 
+    /// Configure optional local on-disk persistence for retained snapshots.
+    pub fn with_retained_store(self, _dir: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
+        Ok(self)
+    }
+
     /// Require this token on every inbound connection.
     pub fn with_auth_token(mut self, token: impl Into<Arc<str>>) -> Self {
         self.auth_token = Some(token.into());
@@ -209,10 +214,10 @@ impl<T: Clone> Hub<T> {
         prefix: String,
         events: Tx<hub_protocol::HubEvent>,
     ) -> tokio::sync::oneshot::Receiver<()> {
-        let hello = hub_protocol::HubEvent {
-            topic: hub_protocol::SUBSCRIBED_TOPIC.to_string(),
-            payload: prefix.clone().into_bytes(),
-        };
+        let hello = hub_protocol::HubEvent::new(
+            hub_protocol::SUBSCRIBED_TOPIC,
+            prefix.clone().into_bytes(),
+        );
         self.events.lock().await.add(prefix, events, hello)
     }
 
@@ -223,10 +228,10 @@ impl<T: Clone> Hub<T> {
         prefix: String,
         events: Tx<hub_protocol::HubEvent>,
     ) -> tokio::sync::oneshot::Receiver<()> {
-        let hello = hub_protocol::HubEvent {
-            topic: hub_protocol::SUBSCRIBED_TOPIC.to_string(),
-            payload: prefix.clone().into_bytes(),
-        };
+        let hello = hub_protocol::HubEvent::new(
+            hub_protocol::SUBSCRIBED_TOPIC,
+            prefix.clone().into_bytes(),
+        );
         self.events.lock().await.add_local(prefix, events, hello)
     }
 

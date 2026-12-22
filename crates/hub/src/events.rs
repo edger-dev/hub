@@ -97,10 +97,7 @@ impl EventSubscribers {
                         Some(event) => event,
                         None => break,
                     },
-                    () = idle => HubEvent {
-                        topic: PING_TOPIC.to_string(),
-                        payload: Vec::new(),
-                    },
+                    () = idle => HubEvent::new(PING_TOPIC, Vec::new()),
                     _ = alive.closed() => break,
                     _ = &mut evicted => break,
                 };

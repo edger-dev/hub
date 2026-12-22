@@ -470,12 +470,7 @@ async fn until_all(rx: &mut vox::Rx<HubEvent>, wanted: &[&str]) -> Vec<String> {
 }
 
 async fn publish(c: &ConsumerApiClient, topic: &str) {
-    c.publish(HubEvent {
-        topic: topic.to_string(),
-        payload: Vec::new(),
-    })
-    .await
-    .unwrap();
+    c.publish(HubEvent::new(topic, Vec::new())).await.unwrap();
 }
 
 async fn subscribe(c: &ConsumerApiClient) -> vox::Rx<HubEvent> {
