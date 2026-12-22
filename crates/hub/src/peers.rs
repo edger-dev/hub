@@ -63,6 +63,7 @@ pub struct Peers {
 }
 
 /// What a follower hands the hub's fan-out.
+// implements: 9949b6fdb45438ca4c71ca9fde1a2f03a9ff8489c0b1656e5952561c8878f4dc@9949b6fdb45438ca4c71ca9fde1a2f03a9ff8489c0b1656e5952561c8878f4dc
 pub(crate) enum Carried {
     /// A peer's own event.
     Event { peer: String, event: HubEvent },

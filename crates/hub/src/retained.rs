@@ -165,6 +165,12 @@ fn decode(mut input: &[u8]) -> io::Result<BTreeMap<String, RetainedEntry>> {
         })?;
 
         let ts_unix_ms = read_u64(&mut input)?;
+        if ts_unix_ms == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "retained timestamp must be non-zero",
+            ));
+        }
 
         let has_publisher = read_u8(&mut input)?;
         let publisher = match has_publisher {
@@ -292,5 +298,18 @@ mod tests {
         assert!(decode(b"BADMAGIC\x00\x00\x00\x00").is_err());
         // Truncated payload fails cleanly.
         assert!(decode(b"HUBRET01\x01\x00\x00\x00").is_err());
+        // Zero timestamp fails validation on decode.
+        let mut zero_ts = BTreeMap::new();
+        zero_ts.insert(
+            "fleet/zero".to_string(),
+            RetainedEntry {
+                payload: b"x".to_vec(),
+                ts_unix_ms: 0,
+                publisher: None,
+            },
+        );
+        let encoded_zero = encode(&zero_ts).unwrap();
+        let err = decode(&encoded_zero).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

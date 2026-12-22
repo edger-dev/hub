@@ -539,6 +539,62 @@ async fn passive_mirror_writes_updates_and_deletes_local_snapshot() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn passive_mirror_preserves_existing_snapshot_on_subscribed_and_skips_noop_delete() {
+    let dir = tempdir::TempDir::new("hub-retained-mirror-existing").expect("tempdir");
+    let out_path = dir.path().join("mirror.bin");
+
+    // Pre-populate an existing backup snapshot on disk.
+    let mut prior = std::collections::BTreeMap::new();
+    prior.insert(
+        "fleet/prior".to_string(),
+        hub::RetainedEntry {
+            payload: b"backup".to_vec(),
+            ts_unix_ms: 1_700_000_000_000,
+            publisher: Some("prior-pub".to_string()),
+        },
+    );
+    RetainedStore::save_file(&out_path, &prior).expect("seed existing snapshot");
+
+    // Start an empty hub and attach the mirror pointing at the existing file.
+    let listener = HubListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().to_string();
+    tokio::spawn(async move { listener.serve(ServedHub::new()).await });
+
+    let mirror_client = consumer_tcp(&addr).await;
+    let (ready_tx, ready_rx) = oneshot::channel();
+    let mirror_out = out_path.clone();
+    let mirror_task = tokio::spawn(async move {
+        let _ = mirror::mirror_from_client_ready(
+            &mirror_client,
+            "fleet/".into(),
+            mirror_out,
+            Some(ready_tx),
+        )
+        .await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), ready_rx)
+        .await
+        .expect("mirror ready in time")
+        .expect("mirror signaled ready");
+
+    // `hub/subscribed` must NOT truncate the existing snapshot file.
+    let after_sub = RetainedStore::load_file(&out_path).expect("load existing snapshot");
+    assert_eq!(after_sub, prior);
+
+    // A no-op delete for an unknown topic must also leave the existing file intact.
+    let publisher = consumer_tcp(&addr).await;
+    publisher
+        .publish(HubEvent::delete_retained("fleet/never-existed"))
+        .await
+        .expect("publish noop delete");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let after_noop = RetainedStore::load_file(&out_path).expect("load after noop delete");
+    assert_eq!(after_noop, prior);
+
+    mirror_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn peer_hub_carries_retained_events_one_hop_without_echo_loops() {
     let (pc, edger) = two_hubs();
     let on_pc = consumer_mem(&pc).await;

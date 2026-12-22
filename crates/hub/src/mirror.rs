@@ -71,7 +71,9 @@ pub async fn mirror_from_client_ready(
         };
 
         if event.topic == SUBSCRIBED_TOPIC {
-            RetainedStore::save_file(&out_path, &entries)?;
+            if !out_path.exists() {
+                RetainedStore::save_file(&out_path, &entries)?;
+            }
             if let Some(tx) = ready.take() {
                 let _ = tx.send(());
             }
@@ -88,7 +90,9 @@ pub async fn mirror_from_client_ready(
         }
 
         if event.payload.is_empty() {
-            entries.remove(&event.topic);
+            if entries.remove(&event.topic).is_some() {
+                RetainedStore::save_file(&out_path, &entries)?;
+            }
         } else {
             entries.insert(
                 event.topic,
@@ -98,8 +102,8 @@ pub async fn mirror_from_client_ready(
                     publisher: event.publisher,
                 },
             );
+            RetainedStore::save_file(&out_path, &entries)?;
         }
-        RetainedStore::save_file(&out_path, &entries)?;
     }
 }
 

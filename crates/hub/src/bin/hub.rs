@@ -5,7 +5,8 @@
 //! nodes, a private network for peer hubs).
 //! Peer hubs: `HUB_NAME` (this hub's name, defaulting to the hostname) and
 //! `HUB_PEERS` (`name=addr,…`); without `HUB_PEERS` the hub stands alone.
-//! Retained events: `HUB_STATE_DIR` enables optional local atomic persistence.
+//! Retained events: `HUB_STATE_DIR` enables optional local atomic persistence
+//! (purely in-memory when unset).
 //! Passive mirror: `hub mirror --hub <addr> --prefix <prefix> --out <path>`.
 //! WebSocket peers may also use `CF_ACCESS_CLIENT_ID` and
 //! `CF_ACCESS_CLIENT_SECRET` as a pair.
