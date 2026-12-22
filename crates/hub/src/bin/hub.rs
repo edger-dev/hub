@@ -5,8 +5,16 @@
 //! nodes, a private network for peer hubs).
 //! Peer hubs: `HUB_NAME` (this hub's name, defaulting to the hostname) and
 //! `HUB_PEERS` (`name=addr,…`); without `HUB_PEERS` the hub stands alone.
+//! Retained events: `HUB_STATE_DIR` enables optional local atomic persistence.
+//! Passive mirror: `hub mirror --hub <addr> --prefix <prefix> --out <path>`.
 //! WebSocket peers may also use `CF_ACCESS_CLIENT_ID` and
 //! `CF_ACCESS_CLIENT_SECRET` as a pair.
+//!
+//! implements: aa3484f52f58dd71c650397133044634215bf38956ae995480c83ba1e72bbdb3@aa3484f52f58dd71c650397133044634215bf38956ae995480c83ba1e72bbdb3
+//! implements: 0c5b6d1f29200978df97aa5b1e5314c486cd75fbab58fef82f93e2b3d0cdcf03@0c5b6d1f29200978df97aa5b1e5314c486cd75fbab58fef82f93e2b3d0cdcf03
+//! task: 30f6771046b21273abadb70b7cc1230aef907f06b53bcedd4594abd8d6ccf935@30f6771046b21273abadb70b7cc1230aef907f06b53bcedd4594abd8d6ccf935
+
+use std::path::PathBuf;
 
 use hub::AccessServiceToken;
 
@@ -35,10 +43,67 @@ fn access_service_token(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct MirrorArgs {
+    hub: String,
+    prefix: String,
+    out: PathBuf,
+}
+
+fn parse_mirror_args(
+    args: impl IntoIterator<Item = String>,
+    default_hub: String,
+) -> Result<MirrorArgs, String> {
+    let mut hub = default_hub;
+    let mut prefix = String::new();
+    let mut out: Option<PathBuf> = None;
+    let mut iter = args.into_iter();
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "--hub" => {
+                hub = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --hub".to_string())?;
+            }
+            "--prefix" => {
+                prefix = iter
+                    .next()
+                    .ok_or_else(|| "missing value for --prefix".to_string())?;
+            }
+            "--out" => {
+                out = Some(PathBuf::from(
+                    iter.next()
+                        .ok_or_else(|| "missing value for --out".to_string())?,
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "unknown flag {other:?}; usage: hub mirror [--hub ADDR] [--prefix PREFIX] --out PATH"
+                ));
+            }
+        }
+    }
+    let out = out.ok_or_else(|| {
+        "missing required --out PATH; usage: hub mirror [--hub ADDR] [--prefix PREFIX] --out PATH"
+            .to_string()
+    })?;
+    Ok(MirrorArgs { hub, prefix, out })
+}
+
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
     let mut args = std::env::args().skip(1);
     let first = args.next();
+    if first.as_deref() == Some("mirror") {
+        let default_hub =
+            std::env::var("HUB_ADDR").unwrap_or_else(|_| "127.0.0.1:15400".to_string());
+        let parsed = parse_mirror_args(args, default_hub)
+            .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidInput, error))?;
+        let auth_token = std::env::var("HUB_AUTH_TOKEN")
+            .ok()
+            .filter(|t| !t.is_empty());
+        return hub::mirror::mirror_tcp(&parsed.hub, parsed.prefix, parsed.out, auth_token).await;
+    }
     if first.as_deref() == Some("keygen") {
         let peer = args.next().ok_or_else(|| {
             std::io::Error::new(
@@ -87,6 +152,11 @@ async fn main() -> std::io::Result<()> {
     let peers = hub::parse_peers(&peers)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let mut hub = hub::ServedHub::new();
+    if let Ok(state_dir) = std::env::var("HUB_STATE_DIR")
+        && !state_dir.is_empty()
+    {
+        hub = hub.with_retained_store(state_dir)?;
+    }
     if let Some(token) = &auth_token {
         hub = hub.with_auth_token(token.as_str());
     }
@@ -195,5 +265,49 @@ mod tests {
         ] {
             assert!(access_service_token(id, secret).is_err());
         }
+    }
+
+    #[test]
+    fn mirror_args_parse_flags_and_require_out() {
+        let parsed = parse_mirror_args(
+            [
+                "--hub",
+                "127.0.0.1:19999",
+                "--prefix",
+                "fleet/",
+                "--out",
+                "/tmp/snap.bin",
+            ]
+            .into_iter()
+            .map(String::from),
+            "127.0.0.1:15400".into(),
+        )
+        .unwrap();
+        assert_eq!(
+            parsed,
+            MirrorArgs {
+                hub: "127.0.0.1:19999".into(),
+                prefix: "fleet/".into(),
+                out: PathBuf::from("/tmp/snap.bin"),
+            }
+        );
+
+        let defaults = parse_mirror_args(
+            ["--out", "snap.bin"].into_iter().map(String::from),
+            "127.0.0.1:15400".into(),
+        )
+        .unwrap();
+        assert_eq!(defaults.hub, "127.0.0.1:15400");
+        assert_eq!(defaults.prefix, "");
+        assert_eq!(defaults.out, PathBuf::from("snap.bin"));
+
+        assert!(parse_mirror_args(Vec::<String>::new(), "127.0.0.1:15400".into()).is_err());
+        assert!(
+            parse_mirror_args(
+                ["--bogus", "x", "--out", "a"].into_iter().map(String::from),
+                "127.0.0.1:15400".into()
+            )
+            .is_err()
+        );
     }
 }

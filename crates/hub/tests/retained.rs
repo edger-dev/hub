@@ -472,9 +472,13 @@ async fn passive_mirror_writes_updates_and_deletes_local_snapshot() {
     let (ready_tx, ready_rx) = oneshot::channel();
     let mirror_out = out_path.clone();
     let mirror_task = tokio::spawn(async move {
-        let _ =
-            mirror::mirror_from_client_ready(&mirror_client, "fleet/".into(), mirror_out, Some(ready_tx))
-                .await;
+        let _ = mirror::mirror_from_client_ready(
+            &mirror_client,
+            "fleet/".into(),
+            mirror_out,
+            Some(ready_tx),
+        )
+        .await;
     });
     tokio::time::timeout(Duration::from_secs(5), ready_rx)
         .await

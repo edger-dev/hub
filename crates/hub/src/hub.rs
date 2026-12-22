@@ -2,6 +2,10 @@
 //!
 //! Every mutation goes through here so the topology and the tail can never
 //! disagree: the event a change implies is broadcast as part of applying it.
+//!
+//! implements: 9949b6fdb45438ca4c71ca9fde1a2f03a9ff8489c0b1656e5952561c8878f4dc@9949b6fdb45438ca4c71ca9fde1a2f03a9ff8489c0b1656e5952561c8878f4dc
+//! implements: aa3484f52f58dd71c650397133044634215bf38956ae995480c83ba1e72bbdb3@aa3484f52f58dd71c650397133044634215bf38956ae995480c83ba1e72bbdb3
+//! task: 30f6771046b21273abadb70b7cc1230aef907f06b53bcedd4594abd8d6ccf935@30f6771046b21273abadb70b7cc1230aef907f06b53bcedd4594abd8d6ccf935
 
 use std::sync::Arc;
 
@@ -13,6 +17,7 @@ use crate::discovery::Subscribers;
 use crate::events::EventSubscribers;
 use crate::peers::{Carried, Peers};
 use crate::registry::Registry;
+use crate::retained::RetainedStore;
 use crate::sessions::Sessions;
 
 /// Shared hub state, cloneable across connection tasks.
@@ -71,8 +76,16 @@ impl<T: Clone> Hub<T> {
         }
     }
 
-    /// Configure optional local on-disk persistence for retained snapshots.
-    pub fn with_retained_store(self, _dir: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
+    /// Configure optional local on-disk persistence for retained snapshots,
+    /// loading any existing snapshot from `dir` immediately.
+    pub fn with_retained_store(self, dir: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
+        let store = RetainedStore::open_dir(dir)?;
+        let mut events = self
+            .events
+            .try_lock()
+            .map_err(|_| std::io::Error::other("hub events lock busy during setup"))?;
+        events.set_store(store)?;
+        drop(events);
         Ok(self)
     }
 
@@ -108,10 +121,17 @@ impl<T: Clone> Hub<T> {
         tokio::spawn(async move {
             while let Some(carried) = carried.recv().await {
                 match carried {
-                    Carried::Event(event) => {
-                        events.lock().await.publish_carried(&event);
+                    Carried::Event { peer, event } => {
+                        events.lock().await.publish_carried(&peer, &event);
                     }
-                    Carried::Lost => events.lock().await.drop_followers(),
+                    Carried::Lost { peer } => {
+                        let mut locked = events.lock().await;
+                        locked.clear_carried(&peer);
+                        locked.drop_followers();
+                    }
+                    Carried::Released { peer } => {
+                        events.lock().await.clear_carried(&peer);
+                    }
                 }
             }
         });
@@ -200,10 +220,15 @@ impl<T: Clone> Hub<T> {
             .map(|(_, entry)| entry.handle.clone())
     }
 
-    /// Queue an event for every subscriber whose prefix matches its topic;
-    /// how many it was queued for. Never waits on a subscriber.
-    pub async fn publish(&self, event: hub_protocol::HubEvent) -> u32 {
-        self.events.lock().await.publish(&event)
+    /// Apply opt-in retention and queue an event for every subscriber whose
+    /// prefix matches its topic; returns how many it was queued for. Never
+    /// waits on a subscriber.
+    pub async fn publish(&self, event: hub_protocol::HubEvent) -> Result<u32, HubError> {
+        self.events
+            .lock()
+            .await
+            .publish(&event)
+            .map_err(|err| HubError::Internal(format!("retained store write failed: {err}")))
     }
 
     /// Attach a consumer to every event whose topic starts with `prefix`; its

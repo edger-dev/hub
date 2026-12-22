@@ -573,8 +573,8 @@ impl ConsumerApi for ConsumerApiHandler {
         Ok(())
     }
 
-    async fn publish(&self, event: hub_protocol::HubEvent) -> Result<u32, HubError> {
-        self.auth.check().await?;
+    async fn publish(&self, mut event: hub_protocol::HubEvent) -> Result<u32, HubError> {
+        let auth_peer = self.auth.check().await?;
         // `hub/` topics are the hub's own word to its subscribers.
         if event.topic.starts_with("hub/") {
             return Err(HubError::Rejected(format!(
@@ -589,7 +589,10 @@ impl ConsumerApi for ConsumerApiHandler {
                 hub_protocol::MAX_EVENT_PAYLOAD
             )));
         }
-        Ok(self.hub.publish(event).await)
+        if event.publisher.is_none() {
+            event.publisher = auth_peer;
+        }
+        self.hub.publish(event).await
     }
 
     async fn subscribe_events(

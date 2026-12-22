@@ -65,9 +65,11 @@ pub struct Peers {
 /// What a follower hands the hub's fan-out.
 pub(crate) enum Carried {
     /// A peer's own event.
-    Event(HubEvent),
+    Event { peer: String, event: HubEvent },
     /// A peer's subscription ended while followed: events may be lost.
-    Lost,
+    Lost { peer: String },
+    /// Nobody locally follows events any longer; clear cached peer snapshots.
+    Released { peer: String },
 }
 
 impl Default for Peers {
@@ -511,7 +513,14 @@ impl Peers {
                                     live = true;
                                     continue;
                                 }
-                                if sink.send(Carried::Event(event)).await.is_err() {
+                                if sink
+                                    .send(Carried::Event {
+                                        peer: peer.clone(),
+                                        event,
+                                    })
+                                    .await
+                                    .is_err()
+                                {
                                     return;
                                 }
                             }
@@ -526,7 +535,21 @@ impl Peers {
             }
             // Ended while followed: whatever the peer published meanwhile is
             // lost, so this hub's followers re-read.
-            if live && !released && sink.send(Carried::Lost).await.is_err() {
+            if live
+                && !released
+                && sink
+                    .send(Carried::Lost { peer: peer.clone() })
+                    .await
+                    .is_err()
+            {
+                return;
+            }
+            if released
+                && sink
+                    .send(Carried::Released { peer: peer.clone() })
+                    .await
+                    .is_err()
+            {
                 return;
             }
             if live {
