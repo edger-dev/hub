@@ -64,11 +64,11 @@
         "nixpkgs": "nixpkgs"
       },
       "locked": {
-        "lastModified": 1782919835,
-        "narHash": "sha256-6PkSYLh+ZwSrBjXyCxwVs/zVzsoetwUAVKDdU+q/wcY=",
+        "lastModified": 1797349397,
+        "narHash": "sha256-exLbxak8rT3AU0W6Ll6ShxkwLJm5PM2VLAqYwK/pU1E=",
         "owner": "edger-dev",
         "repo": "jig",
-        "rev": "e574e1606a96a9d674de4d56835b9773d0566b7e",
+        "rev": "c4167239e9c7de1386601d44dad46b948e3b6151",
         "type": "github"
       },
       "original": {
@@ -80,11 +80,11 @@
     "kinora-src": {
       "flake": false,
       "locked": {
-        "lastModified": 1782720879,
-        "narHash": "sha256-yKyOJCApWY/oy3zUgxwXn5FslwuhPnGcp/RESYRcDtM=",
+        "lastModified": 1797247787,
+        "narHash": "sha256-IQ3YIpjtpWuAQwaIqp5bOb8g7IbqgNH1Js2UF0R1HWA=",
         "owner": "edger-dev",
         "repo": "kinora",
-        "rev": "5a376e0f645421d71d66d96321c30335b4dde5b2",
+        "rev": "a8f335df47c04327801a69d87eea22ccef31d9f8",
         "type": "github"
       },
       "original": {
