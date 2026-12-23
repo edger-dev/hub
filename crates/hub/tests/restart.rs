@@ -15,8 +15,20 @@ use hub_protocol::{LinkLabel, NodeId};
 use node::reconnect::{Backoff, DialOutcome};
 
 fn start_hub(addr: &str) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_hub"))
-        .arg(addr)
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_hub"));
+    for var in [
+        "HUB_ADDR",
+        "HUB_AUTH_TOKEN",
+        "HUB_PEERS",
+        "HUB_NAME",
+        "HUB_TRUST_FILE",
+        "HUB_PRIVATE_KEY_FILE",
+        "HUB_WS_ADDR",
+        "HUB_STATE_DIR",
+    ] {
+        cmd.env_remove(var);
+    }
+    cmd.arg(addr)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
