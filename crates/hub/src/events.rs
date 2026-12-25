@@ -17,7 +17,9 @@
 //! implements: 19983ca5288dc57fe00341ecd0dc00c1c97138a2312cd965a1b86acc9f2e01a8@4f23b5ddf579143ea18d609c2d070468bd37c0296c0d9b258e1437ed6c2861eb
 //! implements: 9949b6fdb45438ca4c71ca9fde1a2f03a9ff8489c0b1656e5952561c8878f4dc@9949b6fdb45438ca4c71ca9fde1a2f03a9ff8489c0b1656e5952561c8878f4dc
 //! implements: aa3484f52f58dd71c650397133044634215bf38956ae995480c83ba1e72bbdb3@aa3484f52f58dd71c650397133044634215bf38956ae995480c83ba1e72bbdb3
+//! implements: cf9e6a3c94fccd234c5b9b6af68082960948ff3d4d79e2cae3b57264fd546666@cf9e6a3c94fccd234c5b9b6af68082960948ff3d4d79e2cae3b57264fd546666
 //! task: 30f6771046b21273abadb70b7cc1230aef907f06b53bcedd4594abd8d6ccf935@30f6771046b21273abadb70b7cc1230aef907f06b53bcedd4594abd8d6ccf935
+//! task: 3fd2ea59d761fa80c627b25220c14b317589ad6b3b2f7ab93d8e86a5cecf09ee@3fd2ea59d761fa80c627b25220c14b317589ad6b3b2f7ab93d8e86a5cecf09ee
 
 use std::collections::BTreeMap;
 use std::io;
@@ -285,13 +287,19 @@ impl EventSubscribers {
     }
 
     /// Queue an event carried from a peer hub: as [`EventSubscribers::publish`],
-    /// updating the in-memory per-peer retained cache when `event.retain`, and
-    /// never forwarding to another peer's subscription, so it crosses one hop.
+    /// qualifying `publisher` as `<peer>::<publisher>` (or just `<peer>` when
+    /// absent or empty), updating the in-memory per-peer retained cache when
+    /// `event.retain`, and never forwarding to another peer's subscription, so
+    /// it crosses one hop.
     pub fn publish_carried(&mut self, peer: &str, event: &HubEvent) -> u32 {
         let mut delivered = event.clone();
         if delivered.ts_unix_ms == 0 {
             delivered.ts_unix_ms = now_unix_ms();
         }
+        delivered.publisher = Some(match &delivered.publisher {
+            Some(publisher) if !publisher.is_empty() => format!("{peer}::{publisher}"),
+            _ => peer.to_string(),
+        });
         if delivered.retain {
             if delivered.payload.is_empty() {
                 if let Some(peer_map) = self.carried_retained.get_mut(peer) {
