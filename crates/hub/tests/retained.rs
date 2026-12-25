@@ -7,7 +7,9 @@
 //! implements: 9949b6fdb45438ca4c71ca9fde1a2f03a9ff8489c0b1656e5952561c8878f4dc@9949b6fdb45438ca4c71ca9fde1a2f03a9ff8489c0b1656e5952561c8878f4dc
 //! implements: aa3484f52f58dd71c650397133044634215bf38956ae995480c83ba1e72bbdb3@aa3484f52f58dd71c650397133044634215bf38956ae995480c83ba1e72bbdb3
 //! implements: 0c5b6d1f29200978df97aa5b1e5314c486cd75fbab58fef82f93e2b3d0cdcf03@0c5b6d1f29200978df97aa5b1e5314c486cd75fbab58fef82f93e2b3d0cdcf03
+//! implements: cf9e6a3c94fccd234c5b9b6af68082960948ff3d4d79e2cae3b57264fd546666@cf9e6a3c94fccd234c5b9b6af68082960948ff3d4d79e2cae3b57264fd546666
 //! task: 30f6771046b21273abadb70b7cc1230aef907f06b53bcedd4594abd8d6ccf935@30f6771046b21273abadb70b7cc1230aef907f06b53bcedd4594abd8d6ccf935
+//! task: 3fd2ea59d761fa80c627b25220c14b317589ad6b3b2f7ab93d8e86a5cecf09ee@3fd2ea59d761fa80c627b25220c14b317589ad6b3b2f7ab93d8e86a5cecf09ee
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -614,7 +616,7 @@ async fn peer_hub_carries_retained_events_one_hop_without_echo_loops() {
     assert!(got_on_pc1.retain);
     assert!(got_on_pc1.retained);
     assert!(got_on_pc1.ts_unix_ms > 0);
-    assert_eq!(got_on_pc1.publisher.as_deref(), Some("edger-pub"));
+    assert_eq!(got_on_pc1.publisher.as_deref(), Some("edger::edger-pub"));
 
     // Second subscriber on `pc` also receives `edger`'s retained snapshot immediately on subscribe.
     let mut pc_rx2 = subscribe_mem(&on_pc, "fleet/").await;
@@ -730,4 +732,111 @@ async fn peer_hub_carries_retained_events_one_hop_without_echo_loops() {
         pc3_topics.iter().any(|t| t == "fleet/from-pc"),
         "local retained topic still replays on pc: {pc3_topics:?}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn carried_event_qualifies_publisher_by_peer_live_and_on_replay() {
+    let (pc, edger) = two_hubs();
+    let on_pc = consumer_mem(&pc).await;
+    let on_edger = consumer_mem(&edger).await;
+
+    // Subscribe on `pc` first so its peer follower is attached and receives
+    // `edger`'s events live.
+    let mut pc_live = subscribe_mem(&on_pc, "fleet/").await;
+    eventually(|| {
+        let edger = edger.clone();
+        async move { edger.event_subscriber_count().await >= 1 }
+    })
+    .await;
+
+    on_edger
+        .publish(HubEvent::retained("fleet/yolo.nix", b"labeled").with_publisher("yolo"))
+        .await
+        .expect("publish labeled");
+    let live_labeled = recv_event(&mut pc_live).await;
+    assert_eq!(live_labeled.topic, "fleet/yolo.nix");
+    assert_eq!(live_labeled.publisher.as_deref(), Some("edger::yolo"));
+    assert!(live_labeled.retain);
+    assert!(!live_labeled.retained);
+
+    on_edger
+        .publish(HubEvent::retained("fleet/unlabeled", b"none"))
+        .await
+        .expect("publish unlabeled");
+    let live_unlabeled = recv_event(&mut pc_live).await;
+    assert_eq!(live_unlabeled.topic, "fleet/unlabeled");
+    assert_eq!(live_unlabeled.publisher.as_deref(), Some("edger"));
+
+    on_edger
+        .publish(HubEvent::retained("fleet/empty-publisher", b"empty").with_publisher(""))
+        .await
+        .expect("publish empty publisher");
+    let live_empty = recv_event(&mut pc_live).await;
+    assert_eq!(live_empty.topic, "fleet/empty-publisher");
+    assert_eq!(live_empty.publisher.as_deref(), Some("edger"));
+
+    // A subscriber joining after the fact replays the cached carried snapshots
+    // with the same peer-qualified publisher.
+    let mut pc_replay = subscribe_mem(&on_pc, "fleet/").await;
+    let mut replayed = Vec::new();
+    while replayed.len() < 3 {
+        replayed.push(recv_event(&mut pc_replay).await);
+    }
+    replayed.sort_by(|a, b| a.topic.cmp(&b.topic));
+    assert_eq!(replayed[0].topic, "fleet/empty-publisher");
+    assert_eq!(replayed[0].publisher.as_deref(), Some("edger"));
+    assert!(replayed[0].retained);
+    assert_eq!(replayed[1].topic, "fleet/unlabeled");
+    assert_eq!(replayed[1].publisher.as_deref(), Some("edger"));
+    assert!(replayed[1].retained);
+    assert_eq!(replayed[2].topic, "fleet/yolo.nix");
+    assert_eq!(replayed[2].publisher.as_deref(), Some("edger::yolo"));
+    assert!(replayed[2].retained);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn carried_events_from_different_peers_keep_distinct_publishers() {
+    let center = ServedHub::new().with_peers(Peers::new("center"));
+    let edger = ServedHub::new().with_peers(Peers::new("edger"));
+    let pc = ServedHub::new().with_peers(Peers::new("pc"));
+    center
+        .peers()
+        .add("edger", dialer(&edger, &center))
+        .expect("add edger");
+    center
+        .peers()
+        .add("pc", dialer(&pc, &center))
+        .expect("add pc");
+
+    let on_edger = consumer_mem(&edger).await;
+    let on_pc = consumer_mem(&pc).await;
+    on_edger
+        .publish(HubEvent::retained("fleet.yolo.nix", b"from-edger").with_publisher("yolo"))
+        .await
+        .expect("publish on edger");
+    on_pc
+        .publish(HubEvent::retained("fleet.yolo.nix", b"from-pc").with_publisher("yolo"))
+        .await
+        .expect("publish on pc");
+
+    let on_center = consumer_mem(&center).await;
+    let mut rx = subscribe_mem(&on_center, "fleet.").await;
+    let mut seen = Vec::new();
+    while seen.len() < 2 {
+        let event = recv_event(&mut rx).await;
+        if event.topic == "fleet.yolo.nix" {
+            seen.push(event);
+        }
+    }
+
+    let edger_event = seen
+        .iter()
+        .find(|e| e.publisher.as_deref() == Some("edger::yolo"))
+        .expect("edger-origin snapshot keeps peer-qualified publisher");
+    assert_eq!(edger_event.payload, b"from-edger");
+    let pc_event = seen
+        .iter()
+        .find(|e| e.publisher.as_deref() == Some("pc::yolo"))
+        .expect("pc-origin snapshot keeps peer-qualified publisher");
+    assert_eq!(pc_event.payload, b"from-pc");
 }
