@@ -586,7 +586,7 @@ pub fn peer_dialer(
     if !matches!(addr.split_once("://"), Some(("ws" | "wss", _))) {
         return tcp_dialer(hub, peer, addr);
     }
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let (hub, peer) = (hub.clone(), peer.to_string());
     Arc::new(move || {
         let (addr, access, hub, peer) = (addr.clone(), access.clone(), hub.clone(), peer.clone());

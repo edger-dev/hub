@@ -32,6 +32,7 @@ pub async fn dial(endpoint: &HubEndpoint) -> Result<Option<WebSocketLink>, Confi
 mod tests {
     use std::time::Duration;
 
+    use rustls::NamedGroup;
     use tokio_tungstenite::tungstenite::Error;
     use tokio_tungstenite::tungstenite::error::UrlError;
 
@@ -43,6 +44,11 @@ mod tests {
         // `Url(TlsFeatureNotEnabled)` — which `dial` would swallow into a silent
         // reconnect loop. With TLS enabled the dial instead blocks inside the
         // handshake against this plain listener (which never speaks TLS).
+        //
+        // The embedded Mozilla roots must be used: with `rustls-tls-native-roots`
+        // a host whose native CA store is unreadable (e.g. Nix sandboxes set
+        // `SSL_CERT_FILE=/no-cert-file.crt`) fails before the handshake with
+        // `no native root CA certificates found`.
         crate::install_crypto_provider();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -69,9 +75,33 @@ mod tests {
             Ok(Err(Error::Url(UrlError::TlsFeatureNotEnabled))) => {
                 panic!("wss dial failed for lack of TLS support")
             }
+            // Native root loading failed before the handshake: a sandbox without
+            // a readable native CA store must still dial over embedded roots.
+            Ok(Err(error)) if error.to_string().contains("root CA") => {
+                panic!("wss dial failed to load roots: {error}")
+            }
             // TLS compiled in: the dial blocks on the TLS handshake.
             Err(_) => {}
             other => panic!("unexpected wss dial outcome: {other:?}"),
         }
+    }
+
+    #[test]
+    fn crypto_provider_offers_hybrid_post_quantum_and_classical_x25519() {
+        // The hub's TLS front end completes only with the provider that offers
+        // both the hybrid X25519MLKEM768 group and classical X25519; the ring
+        // provider has no post-quantum group at all.
+        crate::install_crypto_provider();
+        let provider =
+            rustls::crypto::CryptoProvider::get_default().expect("a default crypto provider");
+        let groups: Vec<NamedGroup> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        assert!(
+            groups.contains(&NamedGroup::X25519MLKEM768),
+            "provider lacks X25519MLKEM768: {groups:?}"
+        );
+        assert!(
+            groups.contains(&NamedGroup::X25519),
+            "provider lacks X25519: {groups:?}"
+        );
     }
 }
