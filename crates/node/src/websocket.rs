@@ -95,6 +95,14 @@ mod tests {
         let provider =
             rustls::crypto::CryptoProvider::get_default().expect("a default crypto provider");
         let groups: Vec<NamedGroup> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        // X25519MLKEM768 must be FIRST: the ClientHello only carries a key_share
+        // for the leading group. Listed later, the client sends a 32-byte X25519
+        // key_share that a middlebox RSTs before the upgrade can complete.
+        assert_eq!(
+            groups.first(),
+            Some(&NamedGroup::X25519MLKEM768),
+            "X25519MLKEM768 must lead kx_groups: {groups:?}"
+        );
         assert!(
             groups.contains(&NamedGroup::X25519MLKEM768),
             "provider lacks X25519MLKEM768: {groups:?}"
