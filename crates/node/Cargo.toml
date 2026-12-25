@@ -13,7 +13,7 @@ tokio = { version = "1", features = ["net", "rt-multi-thread", "macros", "time"]
 vox = { version = "0.10.0-rc.5", features = ["transport-websocket"] }
 facet = "0.50.0-rc.5"
 facet-json = "0.50.0-rc.5"
-tokio-tungstenite = "0.29"
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
 rustls = { version = "0.23", features = ["ring"] }
 
 [dev-dependencies]

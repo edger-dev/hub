@@ -27,3 +27,51 @@ pub async fn dial(endpoint: &HubEndpoint) -> Result<Option<WebSocketLink>, Confi
         Err(_) => Ok(None),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio_tungstenite::tungstenite::Error;
+    use tokio_tungstenite::tungstenite::error::UrlError;
+
+    #[tokio::test]
+    async fn wss_dialing_has_tls_compiled_in() {
+        // Bind a live TCP listener so `connect_async` gets past the TCP connect
+        // and reaches the TLS upgrade. With no TLS feature compiled into
+        // `tokio-tungstenite`, that upgrade fails immediately with
+        // `Url(TlsFeatureNotEnabled)` — which `dial` would swallow into a silent
+        // reconnect loop. With TLS enabled the dial instead blocks inside the
+        // handshake against this plain listener (which never speaks TLS).
+        crate::install_crypto_provider();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a loopback listener");
+        let addr = listener.local_addr().expect("listener address");
+        tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.expect("accept");
+                // Hold the socket open so the TLS handshake stays in flight.
+                tokio::spawn(async move {
+                    let _socket = socket;
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(300),
+            tokio_tungstenite::connect_async(format!("wss://{addr}")),
+        )
+        .await;
+        match outcome {
+            // TLS compiled out: the dial fails at once, before the timeout.
+            Ok(Err(Error::Url(UrlError::TlsFeatureNotEnabled))) => {
+                panic!("wss dial failed for lack of TLS support")
+            }
+            // TLS compiled in: the dial blocks on the TLS handshake.
+            Err(_) => {}
+            other => panic!("unexpected wss dial outcome: {other:?}"),
+        }
+    }
+}
