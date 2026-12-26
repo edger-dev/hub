@@ -747,17 +747,6 @@ fn owned_topology(got: vox::SelfRef<hub_protocol::TopologyEvent>) -> hub_protoco
     out.expect("a topology event")
 }
 
-/// The next topology event from `rx`, or `None` if the stream ends within five
-/// seconds.
-async fn next_topology(
-    rx: &mut vox::Rx<hub_protocol::TopologyEvent>,
-) -> Option<hub_protocol::TopologyEvent> {
-    match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
-        Ok(Ok(Some(event))) => Some(owned_topology(event)),
-        _ => None,
-    }
-}
-
 /// Receive topology events until `want` says one matches (the events it did
 /// not match are returned alongside, preceded by the matching one).
 async fn until_topology(
@@ -785,16 +774,12 @@ async fn until_topology(
 
 fn node_connected(node: &str) -> impl Fn(&hub_protocol::TopologyEvent) -> bool {
     let node = node.to_string();
-    move |event| {
-        matches!(event, hub_protocol::TopologyEvent::NodeConnected(info) if info.node.0 == node)
-    }
+    move |event| matches!(event, hub_protocol::TopologyEvent::NodeConnected(info) if info.node.0 == node)
 }
 
 fn node_disconnected(node: &str) -> impl Fn(&hub_protocol::TopologyEvent) -> bool {
     let node = node.to_string();
-    move |event| {
-        matches!(event, hub_protocol::TopologyEvent::NodeDisconnected(id) if id.0 == node)
-    }
+    move |event| matches!(event, hub_protocol::TopologyEvent::NodeDisconnected(id) if id.0 == node)
 }
 
 fn topology_mentions(event: &hub_protocol::TopologyEvent, node: &str) -> bool {
@@ -824,9 +809,15 @@ async fn a_peers_node_connect_and_disconnect_are_streamed_live() {
 
     let dir = tempdir::TempDir::new("peer-topo-live").unwrap();
     let node = node_on(&edger, "node", dir.path()).await;
-    until_topology(&mut rx, "NodeConnected(edger::node)", node_connected("edger::node")).await;
+    until_topology(
+        &mut rx,
+        "NodeConnected(edger::node)",
+        node_connected("edger::node"),
+    )
+    .await;
 
     let _ = node.shutdown();
+    drop(node);
     until_topology(
         &mut rx,
         "NodeDisconnected(edger::node)",
@@ -854,7 +845,12 @@ async fn a_consumer_subscribed_before_the_peer_connects_still_gets_its_node() {
     .await;
 
     pc.peers().add("edger", dialer(&edger, &pc)).unwrap();
-    until_topology(&mut rx, "NodeConnected(edger::yolo)", node_connected("edger::yolo")).await;
+    until_topology(
+        &mut rx,
+        "NodeConnected(edger::yolo)",
+        node_connected("edger::yolo"),
+    )
+    .await;
 }
 
 /// A peer link that drops and redials streams `NodeDisconnected` for the
@@ -871,7 +867,12 @@ async fn a_peer_link_drop_disconnects_and_redial_reconnects_its_nodes() {
 
     let on_pc = consumer(&pc).await;
     let mut rx = subscribe_topology(&on_pc).await;
-    until_topology(&mut rx, "NodeConnected(edger::yolo)", node_connected("edger::yolo")).await;
+    until_topology(
+        &mut rx,
+        "NodeConnected(edger::yolo)",
+        node_connected("edger::yolo"),
+    )
+    .await;
 
     let first = connections.lock().unwrap()[0].clone();
     let _ = first.shutdown();
@@ -882,8 +883,12 @@ async fn a_peer_link_drop_disconnects_and_redial_reconnects_its_nodes() {
     )
     .await;
 
-    until_topology(&mut rx, "NodeConnected(edger::yolo) again", node_connected("edger::yolo"))
-        .await;
+    until_topology(
+        &mut rx,
+        "NodeConnected(edger::yolo) again",
+        node_connected("edger::yolo"),
+    )
+    .await;
 }
 
 /// One hop only: in `a <-> b <-> c`, a node on `c` reaches `b`'s topology tail
@@ -902,16 +907,19 @@ async fn a_peers_node_reaches_one_hop_and_never_echoes_further() {
     let mut b_rx = subscribe_topology(&on_b).await;
     eventually(|| {
         let (a, b) = (a.clone(), b.clone());
-        async move {
-            a.subscriber_count().await > 0 && b.subscriber_count().await > 0
-        }
+        async move { a.subscriber_count().await > 0 && b.subscriber_count().await > 0 }
     })
     .await;
 
     let dir = tempdir::TempDir::new("peer-topo-onehop").unwrap();
     let _node = node_on(&c, "node", dir.path()).await;
 
-    until_topology(&mut b_rx, "NodeConnected(c::node)", node_connected("c::node")).await;
+    until_topology(
+        &mut b_rx,
+        "NodeConnected(c::node)",
+        node_connected("c::node"),
+    )
+    .await;
 
     // `a` must not hear about `c`'s node at all — wait a while for any leak.
     let leaked = tokio::time::timeout(Duration::from_millis(500), async {
@@ -953,9 +961,15 @@ async fn a_reverse_registered_peers_node_connect_and_disconnect_stream_live() {
 
     let dir = tempdir::TempDir::new("peer-topo-reverse").unwrap();
     let node = node_on(&edger, "node", dir.path()).await;
-    until_topology(&mut rx, "NodeConnected(edger::node)", node_connected("edger::node")).await;
+    until_topology(
+        &mut rx,
+        "NodeConnected(edger::node)",
+        node_connected("edger::node"),
+    )
+    .await;
 
     let _ = node.shutdown();
+    drop(node);
     until_topology(
         &mut rx,
         "NodeDisconnected(edger::node)",

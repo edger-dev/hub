@@ -8,6 +8,7 @@
 
 // implements: ba47c87abc0f961967d5ccfa9254945075c16c1e9a3b8eaed1e8195e1663c241@ba47c87abc0f961967d5ccfa9254945075c16c1e9a3b8eaed1e8195e1663c241
 // implements: 7c924d1c2994326c261f907f81c39f0fa676381b53f7898556893bb4f750d85c@7c924d1c2994326c261f907f81c39f0fa676381b53f7898556893bb4f750d85c
+// implements: 9c7dec92aed7fcbd46c1f6e835026e204dd2464595cae70ff50f04354999a993@9c7dec92aed7fcbd46c1f6e835026e204dd2464595cae70ff50f04354999a993
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -514,22 +515,6 @@ impl ConsumerApiHandler {
     }
 }
 
-/// Drops one topology subscription when its call ends (or is cancelled).
-struct TopologySubscription {
-    hub: ServedHub,
-    id: u64,
-}
-
-impl Drop for TopologySubscription {
-    fn drop(&mut self) {
-        let hub = self.hub.clone();
-        let id = self.id;
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move { hub.unsubscribe_topology(id).await });
-        }
-    }
-}
-
 impl ConsumerApi for ConsumerApiHandler {
     async fn authenticate(&self, token: String) -> Result<(), HubError> {
         self.auth.authenticate(token)
@@ -554,27 +539,46 @@ impl ConsumerApi for ConsumerApiHandler {
 
     async fn subscribe_topology(&self, events: Tx<TopologyEvent>) -> Result<(), HubError> {
         self.auth.check().await?;
-        let id = self.hub.subscribe(events).await;
+        // The channel streams within this call: hold the call open until the
+        // subscriber is gone. While it lives, peers' own topology is followed
+        // here (one subscription per peer, shared by every consumer).
+        let _watching = self.hub.peers().watch_topology();
+        let gone = self.hub.subscribe(events).await;
         // The stored channel holds this connection's core, so the connection
-        // does not end while it lives. Keep the call in flight — closing the
-        // transport cancels it, and the guard below then drops the subscriber.
-        let _subscription = TopologySubscription {
-            hub: self.hub.clone(),
-            id,
-        };
-        let Some(connection) = &self.connection else {
+        // does not end while it lives. Closing the transport cancels the call,
+        // and the guard below then drops the subscriber.
+        if let Some(connection) = &self.connection
+            && let Ok(handle) = connection_handle(connection).await
+        {
+            tokio::select! {
+                _ = gone => {}
+                _ = handle.closed() => {}
+            }
+        } else {
             // A reverse peer lane has no watch handle here; its subscription
-            // is pruned by a failed send (and peers carry keepalives).
-            return Ok(());
-        };
-        if let Ok(handle) = connection_handle(connection).await {
-            let _ = handle.closed().await;
+            // ends when a send finds it gone (peers carry keepalives).
+            let _ = gone.await;
         }
         Ok(())
     }
 
-    async fn subscribe_local_topology(&self, _events: Tx<TopologyEvent>) -> Result<(), HubError> {
-        Err(HubError::Rejected("unimplemented".into()))
+    async fn subscribe_local_topology(&self, events: Tx<TopologyEvent>) -> Result<(), HubError> {
+        self.auth.check().await?;
+        // As `subscribe_topology`, for a peer hub following this hub's own
+        // tail: the atomic local replay, then only local changes — never a
+        // topology event carried from another peer.
+        let gone = self.hub.subscribe_local_topology(events).await;
+        if let Some(connection) = &self.connection
+            && let Ok(handle) = connection_handle(connection).await
+        {
+            tokio::select! {
+                _ = gone => {}
+                _ = handle.closed() => {}
+            }
+        } else {
+            let _ = gone.await;
+        }
+        Ok(())
     }
 
     async fn publish(&self, mut event: hub_protocol::HubEvent) -> Result<u32, HubError> {

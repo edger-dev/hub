@@ -4,13 +4,16 @@
 //! A peer is dialled as a consumer of the other hub and registers its own name
 //! for a reverse consumer lane on the same connection. Its own nodes come from
 //! `local_topology`, calls go through `route` with the name stripped (and
-//! refused if still qualified), and events through one `subscribe_local_events`
-//! per peer, held while anyone here subscribes. The two `local` methods keep
-//! everything one hop. Older peers can remain forward-only.
+//! refused if still qualified), events through one `subscribe_local_events`
+//! per peer, and topology through one `subscribe_local_topology` per peer —
+//! each held while anyone here subscribes to the matching tail. The `local`
+//! methods keep everything one hop. Older peers can remain forward-only.
 //!
 //! implements: a297d880b240fa86f9872753ebc3009c0d3af0dd572ec9eaa2a17a3f815f8d45@55ffeceb39795324eb405923fdba976d6b9a2e959425e4dee7511dc681794e87
 //! implements: 586748b7b572d2285f4747e555105426f76892c08966826018bfc00ae8d48efa@701163e19fa9e575f1e75f0b347c08ef3b640403f42e6282fab59a6917561c1a
+//! implements: 9c7dec92aed7fcbd46c1f6e835026e204dd2464595cae70ff50f04354999a993@9c7dec92aed7fcbd46c1f6e835026e204dd2464595cae70ff50f04354999a993
 
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,8 +22,8 @@ use std::time::Duration;
 
 use hub_protocol::service::{ConsumerApiClient, ForwardedDiagnosticsApiClient, PeerIngressClient};
 use hub_protocol::{
-    DiagnosticStatus, HubEvent, NodeInfo, PEER_SEPARATOR, PeerDiagnostic, SessionInfo,
-    TopologySnapshot,
+    DiagnosticStatus, HubEvent, NodeId, NodeInfo, PEER_SEPARATOR, PeerDiagnostic, SessionInfo,
+    TopologyEvent, TopologySnapshot,
 };
 use tokio::sync::{mpsc, watch};
 use vox::ConnectionHandle;
@@ -55,8 +58,13 @@ pub struct Peers {
     /// How many subscribers here follow events: peers' events are carried
     /// only while this is above zero.
     watchers: Arc<watch::Sender<usize>>,
+    /// How many subscribers here follow topology: peers' own topology is
+    /// followed only while this is above zero.
+    topo_watchers: Arc<watch::Sender<usize>>,
     /// Where carried events go: the hub's fan-out, set by the hub.
     sink: Arc<Mutex<Option<mpsc::Sender<Carried>>>>,
+    /// Where carried topology goes: the hub's topology fan-out, set by the hub.
+    topo_sink: Arc<Mutex<Option<mpsc::Sender<TopologyEvent>>>>,
     auth_token: Option<String>,
     signing_key: Option<Arc<hub_protocol::SigningKey>>,
     next_registration: Arc<AtomicU64>,
@@ -79,7 +87,9 @@ impl Default for Peers {
             name: None,
             peers: Arc::default(),
             watchers: Arc::new(watch::channel(0).0),
+            topo_watchers: Arc::new(watch::channel(0).0),
             sink: Arc::default(),
+            topo_sink: Arc::default(),
             auth_token: None,
             signing_key: None,
             next_registration: Arc::new(AtomicU64::new(1)),
@@ -87,8 +97,8 @@ impl Default for Peers {
     }
 }
 
-/// Held while a subscriber here follows events; dropping it lets the peers'
-/// subscriptions go once nobody follows.
+/// Held while a subscriber here follows events (or topology); dropping it
+/// lets the peers' subscriptions go once nobody follows.
 pub struct Watching(Arc<watch::Sender<usize>>);
 
 impl Drop for Watching {
@@ -159,10 +169,32 @@ impl Peers {
             .clone()
     }
 
+    /// Send carried topology into `sink` (the hub's topology fan-out).
+    pub(crate) fn set_topology_sink(&self, sink: mpsc::Sender<TopologyEvent>) {
+        *self
+            .topo_sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sink);
+    }
+
+    fn topology_sink(&self) -> Option<mpsc::Sender<TopologyEvent>> {
+        self.topo_sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// Count a subscriber here as following events while the guard lives.
     pub fn watch(&self) -> Watching {
         self.watchers.send_modify(|n| *n += 1);
         Watching(Arc::clone(&self.watchers))
+    }
+
+    /// Count a subscriber here as following topology while the guard lives:
+    /// each peer's own topology tail is followed while at least one is held.
+    pub fn watch_topology(&self) -> Watching {
+        self.topo_watchers.send_modify(|n| *n += 1);
+        Watching(Arc::clone(&self.topo_watchers))
     }
 
     /// Attach a consumer opened back over an authenticated peer connection.
@@ -195,8 +227,11 @@ impl Peers {
         })?;
         if follow {
             let peers = self.clone();
-            let peer = peer.to_string();
-            tokio::spawn(async move { peers.follow(peer).await });
+            let followed = peer.to_string();
+            tokio::spawn(async move { peers.follow(followed).await });
+            let peers = self.clone();
+            let watched = peer.to_string();
+            tokio::spawn(async move { peers.follow_topology(watched).await });
         }
         Ok(registration)
     }
@@ -327,6 +362,7 @@ impl Peers {
             return Err(format!("peer {peer:?} is already added"));
         }
         let (peers, name) = (self.clone(), peer.clone());
+        let topology_peer = peer.clone();
         tokio::spawn(async move {
             let mut wait = Duration::from_secs(1);
             loop {
@@ -396,6 +432,8 @@ impl Peers {
         });
         let peers = self.clone();
         tokio::spawn(async move { peers.follow(peer).await });
+        let peers = self.clone();
+        tokio::spawn(async move { peers.follow_topology(topology_peer).await });
         Ok(())
     }
 
@@ -559,6 +597,112 @@ impl Peers {
                 tokio::time::sleep(wait).await;
                 wait = (wait * 2).min(REDIAL_MAX);
             }
+        }
+    }
+
+    /// Follow `peer`'s own topology while anyone here subscribes to topology:
+    /// one `subscribe_local_topology` per peer, whatever the number of
+    /// consumers. Each event is qualified with the peer's name before it
+    /// enters the hub's topology fan-out; when the stream ends while still
+    /// watched, every node tracked from the peer is reported disconnected, and
+    /// the next (re)subscription's atomic replay reports them connected again.
+    async fn follow_topology(&self, peer: String) {
+        let mut watching = self.topo_watchers.subscribe();
+        let mut wait = Duration::from_secs(1);
+        loop {
+            if !wait_until(&mut watching, |n| n > 0).await {
+                return;
+            }
+            let (Some(client), Some(sink)) = (self.client(&peer).await, self.topology_sink())
+            else {
+                // The peer is down (its redial runs apart): look again soon, so
+                // its topology is followed as soon as it is back.
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            };
+            // The atomic replay of the subscription says its state is live;
+            // only once an event has arrived can its stream ending be a loss.
+            let mut released = false;
+            let mut seen = false;
+            let mut known: BTreeSet<NodeId> = BTreeSet::new();
+            {
+                let (tx, mut rx) = vox::channel::<TopologyEvent>();
+                let call = client.subscribe_local_topology(tx);
+                tokio::pin!(call);
+                loop {
+                    tokio::select! {
+                        _ = &mut call => break,
+                        got = rx.recv() => match got {
+                            Ok(Some(event)) => {
+                                let mut owned = None;
+                                let _ = event.map(|e| owned = Some(e));
+                                let Some(event) = owned else { continue };
+                                seen = true;
+                                let qualified = qualify_topology(&peer, event);
+                                match &qualified {
+                                    TopologyEvent::NodeConnected(info) => {
+                                        known.insert(info.node.clone());
+                                    }
+                                    TopologyEvent::NodeDisconnected(id) => {
+                                        known.remove(id);
+                                    }
+                                    _ => {}
+                                }
+                                if sink.send(qualified).await.is_err() {
+                                    return;
+                                }
+                            }
+                            _ => break,
+                        },
+                        _ = wait_until(&mut watching, |n| n == 0) => {
+                            released = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            // Ended while still watched: the peer's view is gone with it, so
+            // what we held from it is reported disconnected; a reconnect
+            // reconnects them from the next subscription's initial replay.
+            // Released: nobody follows any more, so nothing is reported.
+            if !released {
+                for node in std::mem::take(&mut known) {
+                    if sink
+                        .send(TopologyEvent::NodeDisconnected(node))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+            if seen || released {
+                wait = Duration::from_secs(1);
+            } else {
+                tokio::time::sleep(wait).await;
+                wait = (wait * 2).min(REDIAL_MAX);
+            }
+        }
+    }
+}
+
+/// Qualify `event`'s node (or node link) with `peer`'s name, so a peer's node
+/// is `<peer>::<node>` and cannot collide with a local one.
+fn qualify_topology(peer: &str, event: TopologyEvent) -> TopologyEvent {
+    match event {
+        TopologyEvent::NodeConnected(mut info) => {
+            info.node = NodeId::qualified(peer, &info.node);
+            TopologyEvent::NodeConnected(info)
+        }
+        TopologyEvent::NodeDisconnected(node) => {
+            TopologyEvent::NodeDisconnected(NodeId::qualified(peer, &node))
+        }
+        TopologyEvent::LinkConnected(node, link) => {
+            TopologyEvent::LinkConnected(NodeId::qualified(peer, &node), link)
+        }
+        TopologyEvent::LinkDisconnected(mut link) => {
+            link.node = NodeId::qualified(peer, &link.node);
+            TopologyEvent::LinkDisconnected(link)
         }
     }
 }

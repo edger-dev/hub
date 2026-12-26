@@ -5,12 +5,16 @@
 //!
 //! implements: 9949b6fdb45438ca4c71ca9fde1a2f03a9ff8489c0b1656e5952561c8878f4dc@9949b6fdb45438ca4c71ca9fde1a2f03a9ff8489c0b1656e5952561c8878f4dc
 //! implements: aa3484f52f58dd71c650397133044634215bf38956ae995480c83ba1e72bbdb3@aa3484f52f58dd71c650397133044634215bf38956ae995480c83ba1e72bbdb3
+//! implements: 9c7dec92aed7fcbd46c1f6e835026e204dd2464595cae70ff50f04354999a993@9c7dec92aed7fcbd46c1f6e835026e204dd2464595cae70ff50f04354999a993
 //! task: 30f6771046b21273abadb70b7cc1230aef907f06b53bcedd4594abd8d6ccf935@30f6771046b21273abadb70b7cc1230aef907f06b53bcedd4594abd8d6ccf935
 
+use std::marker::PhantomData;
 use std::sync::Arc;
 
-use hub_protocol::{HubError, LinkSelector, NodeLink, Registration, TopologySnapshot, TrustStore};
-use tokio::sync::Mutex;
+use hub_protocol::{
+    HubError, LinkSelector, NodeLink, Registration, TopologyEvent, TopologySnapshot, TrustStore,
+};
+use tokio::sync::{Mutex, mpsc, oneshot};
 use vox::Tx;
 
 use crate::discovery::Subscribers;
@@ -39,6 +43,7 @@ pub struct Hub<T> {
 struct Inner<T> {
     registry: Registry<T>,
     subscribers: Subscribers,
+    _links: PhantomData<T>,
 }
 
 impl<T> Clone for Hub<T> {
@@ -54,19 +59,20 @@ impl<T> Clone for Hub<T> {
     }
 }
 
-impl<T: Clone> Default for Hub<T> {
+impl<T: Clone + Send + 'static> Default for Hub<T> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T: Clone> Hub<T> {
+impl<T: Clone + Send + 'static> Hub<T> {
     /// A hub with nothing connected.
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(Inner {
                 registry: Registry::new(),
                 subscribers: Subscribers::new(),
+                _links: PhantomData,
             })),
             events: Arc::new(Mutex::new(EventSubscribers::new())),
             peers: Peers::default(),
@@ -115,9 +121,15 @@ impl<T: Clone> Hub<T> {
     /// enter this hub's fan-out, never to a peer's own subscription. Needs a
     /// tokio runtime.
     pub fn with_peers(mut self, peers: Peers) -> Self {
-        let (sink, mut carried) = tokio::sync::mpsc::channel::<Carried>(1024);
+        let (sink, mut carried) = mpsc::channel::<Carried>(1024);
         peers.set_sink(sink);
+        // A peer's own topology events enter this hub's topology fan-out,
+        // never its local-only subscribers (a peer hub's tail), so they cross
+        // one hop and never echo.
+        let (topo_sink, mut carried_topology) = mpsc::channel::<TopologyEvent>(1024);
+        peers.set_topology_sink(topo_sink);
         let events = Arc::clone(&self.events);
+        let inner = Arc::clone(&self.inner);
         tokio::spawn(async move {
             while let Some(carried) = carried.recv().await {
                 match carried {
@@ -133,6 +145,11 @@ impl<T: Clone> Hub<T> {
                         events.lock().await.clear_carried(&peer);
                     }
                 }
+            }
+        });
+        tokio::spawn(async move {
+            while let Some(event) = carried_topology.recv().await {
+                inner.lock().await.subscribers.broadcast_carried(event);
             }
         });
         self.peers = peers;
@@ -152,7 +169,7 @@ impl<T: Clone> Hub<T> {
         let mut inner = self.inner.lock().await;
         let (id, event) = inner.registry.register(registration, handle);
         if let Some(event) = event {
-            inner.subscribers.broadcast(event).await;
+            inner.subscribers.broadcast(event);
         }
         id
     }
@@ -162,7 +179,7 @@ impl<T: Clone> Hub<T> {
     pub async fn disconnect(&self, target: &NodeLink, registration: u64) {
         let mut inner = self.inner.lock().await;
         if let Some(event) = inner.registry.remove(target, registration) {
-            inner.subscribers.broadcast(event).await;
+            inner.subscribers.broadcast(event);
         }
     }
 
@@ -201,14 +218,33 @@ impl<T: Clone> Hub<T> {
         self.sessions.client(id)
     }
 
-    /// Attach a consumer to the live topology tail (§2.6).
-    pub async fn subscribe(&self, events: Tx<hub_protocol::TopologyEvent>) -> u64 {
+    /// Attach a consumer to the live topology tail (§2.6): this hub's local
+    /// changes and the events carried from one-hop peers. The returned receiver
+    /// resolves once the consumer is gone (or fell too far behind) and its call
+    /// should return.
+    pub async fn subscribe(&self, events: Tx<TopologyEvent>) -> oneshot::Receiver<()> {
         self.inner.lock().await.subscribers.add(events)
     }
 
-    /// Drop one topology subscriber; its connection, if any, is then free.
-    pub async fn unsubscribe_topology(&self, id: u64) {
-        self.inner.lock().await.subscribers.remove(id);
+    /// Attach a peer hub to this hub's own topology tail: atomically snapshot
+    /// the currently connected local nodes as initial `NodeConnected` events
+    /// and register a local-only subscriber under the same lock, so no local
+    /// change falls between the replay and the live tail, and no event carried
+    /// from another peer is ever delivered. The returned receiver resolves once
+    /// the subscriber is gone.
+    pub async fn subscribe_local_topology(
+        &self,
+        events: Tx<TopologyEvent>,
+    ) -> oneshot::Receiver<()> {
+        let mut inner = self.inner.lock().await;
+        let initial: Vec<TopologyEvent> = inner
+            .registry
+            .snapshot()
+            .nodes
+            .into_iter()
+            .map(TopologyEvent::NodeConnected)
+            .collect();
+        inner.subscribers.add_local(events, initial)
     }
 
     /// Resolve a routing target to the handle that should answer it (§2.5).
