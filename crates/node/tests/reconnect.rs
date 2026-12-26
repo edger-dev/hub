@@ -218,6 +218,13 @@ impl ConsumerApi for SelfCheckHub {
         Ok(())
     }
 
+    async fn subscribe_local_topology(
+        &self,
+        _events: vox::Tx<TopologyEvent>,
+    ) -> Result<(), HubError> {
+        Err(HubError::Rejected("not used by this test".into()))
+    }
+
     async fn route(
         &self,
         _target: LinkSelector,

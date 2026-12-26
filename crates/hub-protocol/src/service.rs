@@ -117,7 +117,21 @@ pub trait ConsumerApi {
     /// Subscribe to live topology changes; the hub sends each change into
     /// `events` (§2.6). Pair a first [`ConsumerApi::topology`] snapshot with this
     /// tail to hold a current view.
+    ///
+    /// The tail carries this hub's own nodes by their bare names and each
+    /// one-hop peer's own nodes qualified as `<peer>::<node>`; a node drops as
+    /// `<peer>::<node>` too.
+    // implements: 9c7dec92aed7fcbd46c1f6e835026e204dd2464595cae70ff50f04354999a993@9c7dec92aed7fcbd46c1f6e835026e204dd2464595cae70ff50f04354999a993
     async fn subscribe_topology(&self, events: Tx<TopologyEvent>) -> Result<(), HubError>;
+
+    /// This hub's own topology tail, with no peer's — what a peer hub follows,
+    /// so a topology event crosses one hop and never echoes.
+    ///
+    /// Atomically replays this hub's currently connected nodes as initial
+    /// [`TopologyEvent::NodeConnected`] events, then streams only this hub's
+    /// local registry changes.
+    // implements: 9c7dec92aed7fcbd46c1f6e835026e204dd2464595cae70ff50f04354999a993@9c7dec92aed7fcbd46c1f6e835026e204dd2464595cae70ff50f04354999a993
+    async fn subscribe_local_topology(&self, events: Tx<TopologyEvent>) -> Result<(), HubError>;
 
     /// Route one call to a connector on the selected node/link (§1, §2.5).
     ///

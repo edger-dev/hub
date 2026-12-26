@@ -726,3 +726,240 @@ async fn a_peer_lets_go_once_nobody_follows() {
     }
     panic!("the peer still holds this hub's subscription");
 }
+
+// ---------------------------------------------------------------------------
+// Peer topology forwarding
+// implements: 9c7dec92aed7fcbd46c1f6e835026e204dd2464595cae70ff50f04354999a993@9c7dec92aed7fcbd46c1f6e835026e204dd2464595cae70ff50f04354999a993
+// ---------------------------------------------------------------------------
+
+async fn subscribe_topology(c: &ConsumerApiClient) -> vox::Rx<hub_protocol::TopologyEvent> {
+    let (tx, rx) = vox::channel::<hub_protocol::TopologyEvent>();
+    let c = c.clone();
+    tokio::spawn(async move {
+        let _ = c.subscribe_topology(tx).await;
+    });
+    rx
+}
+
+fn owned_topology(got: vox::SelfRef<hub_protocol::TopologyEvent>) -> hub_protocol::TopologyEvent {
+    let mut out = None;
+    let _ = got.map(|e| out = Some(e));
+    out.expect("a topology event")
+}
+
+/// The next topology event from `rx`, or `None` if the stream ends within five
+/// seconds.
+async fn next_topology(
+    rx: &mut vox::Rx<hub_protocol::TopologyEvent>,
+) -> Option<hub_protocol::TopologyEvent> {
+    match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+        Ok(Ok(Some(event))) => Some(owned_topology(event)),
+        _ => None,
+    }
+}
+
+/// Receive topology events until `want` says one matches (the events it did
+/// not match are returned alongside, preceded by the matching one).
+async fn until_topology(
+    rx: &mut vox::Rx<hub_protocol::TopologyEvent>,
+    what: &str,
+    want: impl Fn(&hub_protocol::TopologyEvent) -> bool,
+) -> Vec<hub_protocol::TopologyEvent> {
+    let mut seen: Vec<hub_protocol::TopologyEvent> = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(left, rx.recv()).await {
+            Ok(Ok(Some(event))) => {
+                let event = owned_topology(event);
+                let hit = want(&event);
+                seen.push(event);
+                if hit {
+                    return seen;
+                }
+            }
+            _ => panic!("never saw {what}; saw {seen:?}"),
+        }
+    }
+}
+
+fn node_connected(node: &str) -> impl Fn(&hub_protocol::TopologyEvent) -> bool {
+    let node = node.to_string();
+    move |event| {
+        matches!(event, hub_protocol::TopologyEvent::NodeConnected(info) if info.node.0 == node)
+    }
+}
+
+fn node_disconnected(node: &str) -> impl Fn(&hub_protocol::TopologyEvent) -> bool {
+    let node = node.to_string();
+    move |event| {
+        matches!(event, hub_protocol::TopologyEvent::NodeDisconnected(id) if id.0 == node)
+    }
+}
+
+fn topology_mentions(event: &hub_protocol::TopologyEvent, node: &str) -> bool {
+    match event {
+        hub_protocol::TopologyEvent::NodeConnected(info) => info.node.0 == node,
+        hub_protocol::TopologyEvent::NodeDisconnected(id) => id.0 == node,
+        hub_protocol::TopologyEvent::LinkConnected(id, _) => id.0 == node,
+        hub_protocol::TopologyEvent::LinkDisconnected(link) => link.node.0 == node,
+    }
+}
+
+/// The consumer subscribes to `pc`'s topology tail first; a node that then
+/// connects on peer `edger` is streamed live as `edger::node`, and its
+/// disconnect likewise.
+#[tokio::test]
+async fn a_peers_node_connect_and_disconnect_are_streamed_live() {
+    let (pc, edger) = two_hubs();
+    let on_pc = consumer(&pc).await;
+    let mut rx = subscribe_topology(&on_pc).await;
+
+    // Wait until the hub has attached the subscriber (and peers' follower).
+    eventually(|| {
+        let pc = pc.clone();
+        async move { pc.subscriber_count().await > 0 }
+    })
+    .await;
+
+    let dir = tempdir::TempDir::new("peer-topo-live").unwrap();
+    let node = node_on(&edger, "node", dir.path()).await;
+    until_topology(&mut rx, "NodeConnected(edger::node)", node_connected("edger::node")).await;
+
+    let _ = node.shutdown();
+    until_topology(
+        &mut rx,
+        "NodeDisconnected(edger::node)",
+        node_disconnected("edger::node"),
+    )
+    .await;
+}
+
+/// A consumer subscribes before the peer link exists at all: when `pc` peers
+/// with `edger` afterwards, the peer's already-connected node is replayed as
+/// `NodeConnected(edger::node)`.
+#[tokio::test]
+async fn a_consumer_subscribed_before_the_peer_connects_still_gets_its_node() {
+    let pc = ServedHub::new().with_peers(Peers::new("pc"));
+    let edger = ServedHub::new().with_peers(Peers::new("edger"));
+    let dir = tempdir::TempDir::new("peer-topo-before").unwrap();
+    let _yolo = node_on(&edger, "yolo", dir.path()).await;
+
+    let on_pc = consumer(&pc).await;
+    let mut rx = subscribe_topology(&on_pc).await;
+    eventually(|| {
+        let pc = pc.clone();
+        async move { pc.subscriber_count().await > 0 }
+    })
+    .await;
+
+    pc.peers().add("edger", dialer(&edger, &pc)).unwrap();
+    until_topology(&mut rx, "NodeConnected(edger::yolo)", node_connected("edger::yolo")).await;
+}
+
+/// A peer link that drops and redials streams `NodeDisconnected` for the
+/// peer's nodes and then `NodeConnected` again from the fresh subscription's
+/// initial replay.
+#[tokio::test]
+async fn a_peer_link_drop_disconnects_and_redial_reconnects_its_nodes() {
+    let pc = ServedHub::new().with_peers(Peers::new("pc"));
+    let edger = ServedHub::new().with_peers(Peers::new("edger"));
+    let (dialer, connections) = recording_dialer(&edger, &pc);
+    pc.peers().add("edger", dialer).unwrap();
+    let dir = tempdir::TempDir::new("peer-topo-drop").unwrap();
+    let _yolo = node_on(&edger, "yolo", dir.path()).await;
+
+    let on_pc = consumer(&pc).await;
+    let mut rx = subscribe_topology(&on_pc).await;
+    until_topology(&mut rx, "NodeConnected(edger::yolo)", node_connected("edger::yolo")).await;
+
+    let first = connections.lock().unwrap()[0].clone();
+    let _ = first.shutdown();
+    until_topology(
+        &mut rx,
+        "NodeDisconnected(edger::yolo)",
+        node_disconnected("edger::yolo"),
+    )
+    .await;
+
+    until_topology(&mut rx, "NodeConnected(edger::yolo) again", node_connected("edger::yolo"))
+        .await;
+}
+
+/// One hop only: in `a <-> b <-> c`, a node on `c` reaches `b`'s topology tail
+/// as `c::node` and never reaches `a`'s.
+#[tokio::test]
+async fn a_peers_node_reaches_one_hop_and_never_echoes_further() {
+    let a = ServedHub::new().with_peers(Peers::new("a"));
+    let b = ServedHub::new().with_peers(Peers::new("b"));
+    let c = ServedHub::new().with_peers(Peers::new("c"));
+    b.peers().add("a", dialer(&a, &b)).unwrap();
+    b.peers().add("c", dialer(&c, &b)).unwrap();
+
+    let on_a = consumer(&a).await;
+    let on_b = consumer(&b).await;
+    let mut a_rx = subscribe_topology(&on_a).await;
+    let mut b_rx = subscribe_topology(&on_b).await;
+    eventually(|| {
+        let (a, b) = (a.clone(), b.clone());
+        async move {
+            a.subscriber_count().await > 0 && b.subscriber_count().await > 0
+        }
+    })
+    .await;
+
+    let dir = tempdir::TempDir::new("peer-topo-onehop").unwrap();
+    let _node = node_on(&c, "node", dir.path()).await;
+
+    until_topology(&mut b_rx, "NodeConnected(c::node)", node_connected("c::node")).await;
+
+    // `a` must not hear about `c`'s node at all — wait a while for any leak.
+    let leaked = tokio::time::timeout(Duration::from_millis(500), async {
+        loop {
+            match a_rx.recv().await {
+                Ok(Some(event)) => {
+                    let event = owned_topology(event);
+                    if topology_mentions(&event, "c::node") {
+                        return Some(event);
+                    }
+                }
+                _ => return None,
+            }
+        }
+    })
+    .await;
+    assert!(
+        leaked.is_err(),
+        "a's topology tail heard about c's node two hops away: {leaked:?}"
+    );
+}
+
+/// Reverse peer direction: `edger` dials `hub` and registers there; a node
+/// connecting or disconnecting on `edger` streams live to `hub`'s topology
+/// consumer as `edger::node`, though `hub` has no dialer for `edger`.
+#[tokio::test]
+async fn a_reverse_registered_peers_node_connect_and_disconnect_stream_live() {
+    let hub = ServedHub::new().with_peers(Peers::new("hub"));
+    let edger = ServedHub::new().with_peers(Peers::new("edger"));
+    edger.peers().add("hub", dialer(&hub, &edger)).unwrap();
+
+    let on_hub = consumer(&hub).await;
+    let mut rx = subscribe_topology(&on_hub).await;
+    eventually(|| {
+        let hub = hub.clone();
+        async move { !hub.peers().names().is_empty() || hub.subscriber_count().await > 0 }
+    })
+    .await;
+
+    let dir = tempdir::TempDir::new("peer-topo-reverse").unwrap();
+    let node = node_on(&edger, "node", dir.path()).await;
+    until_topology(&mut rx, "NodeConnected(edger::node)", node_connected("edger::node")).await;
+
+    let _ = node.shutdown();
+    until_topology(
+        &mut rx,
+        "NodeDisconnected(edger::node)",
+        node_disconnected("edger::node"),
+    )
+    .await;
+}

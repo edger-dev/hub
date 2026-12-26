@@ -573,6 +573,10 @@ impl ConsumerApi for ConsumerApiHandler {
         Ok(())
     }
 
+    async fn subscribe_local_topology(&self, _events: Tx<TopologyEvent>) -> Result<(), HubError> {
+        Err(HubError::Rejected("unimplemented".into()))
+    }
+
     async fn publish(&self, mut event: hub_protocol::HubEvent) -> Result<u32, HubError> {
         let auth_peer = self.auth.check().await?;
         // `hub/` topics are the hub's own word to its subscribers.
